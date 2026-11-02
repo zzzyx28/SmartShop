@@ -1,28 +1,30 @@
 package com.backend.agent.orchestration;
+
+import java.util.*;
 import com.backend.agent.domain.*;
 import com.backend.service.AiService;
 import com.backend.util.AiRequestContext;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
-import java.util.*;
-@Component @Profile("stub")
+
+@Component
+@Profile("stub")
 public class StubAgentWorker implements AgentWorker {
- private final AiService ai;public StubAgentWorker(AiService ai){this.ai=ai;}
- public String execute(AgentRole role,String query,List<AgentTaskExecution> evidence,AgentExecutionContext context,boolean approved){
-  AiRequestContext.set(new AiRequestContext.Holder(context.userId(),context.username(),context.userType(),context.runId(),approved && role==AgentRole.TRANSACTION_EXECUTOR));
-  try{return switch(role){
-   case ACTIVITY_RESEARCHER -> "[替身] 查到活动："+ai.listUpcomingActivities(5).stream().map(a->a.getActivityCode()+":"+a.getTitle()).toList();
-   case REGISTRATION_SPECIALIST -> "[替身] 本人报名："+ai.getMyRegistrations().size();
-   case TRANSACTION_EXECUTOR -> {
-    if(!approved)throw new IllegalStateException("审批未通过");
-    var code=java.util.regex.Pattern.compile("ACT-[A-Z0-9-]+").matcher(query);
-    if(!code.find())throw new IllegalArgumentException("替身报名演示需要活动编码，例如 ACT-ALGO-001");
-    var registration=ai.createRegistration(null,code.group(),null);yield "[替身] 报名成功："+registration.getId();
-   }
-   case DATA_ANALYST -> "[替身] 仪表盘："+ai.getDashboardOverview();
-   case POLICY_ANALYST -> "[替身] 政策查询替身；真实政策问答需启用模型。";
-   default -> "[替身] 你好，校园活动助手已就绪。";
-  };}finally{AiRequestContext.clear();}
- }
- public String review(String query,List<AgentTaskExecution> evidence,AgentExecutionContext context,boolean mutation){return "[本地模型替身] "+evidence.stream().filter(e->e.getStatus()==TaskStatus.COMPLETED).map(AgentTaskExecution::getOutput).toList();}
+    private final AiService ai;
+    private final ObjectMapper mapper;
+    public StubAgentWorker(AiService ai, ObjectMapper mapper) { this.ai = ai; this.mapper = mapper; }
+    public ExpertResult execute(AgentRole role, String objective, List<AgentTaskExecution> evidence, AgentExecutionContext context) {
+        AiRequestContext.set(new AiRequestContext.Holder(context.userId(), context.username(), context.userType()));
+        try {
+            if (role == AgentRole.POLICY_ANALYST) return new ExpertResult(ExpertResult.Status.NO_EVIDENCE,
+                    "[替身] 未执行真实政策检索", List.of(), List.of("真实政策证据"), "启用真实模型后检索", List.of());
+            String tool = role == AgentRole.REGISTRATION_SPECIALIST ? "getMyRegistrations" : "listUpcomingActivities";
+            Object data = role == AgentRole.REGISTRATION_SPECIALIST ? ai.getMyRegistrations() : ai.listUpcomingActivities(5);
+            String ref = "stub-source:" + UUID.randomUUID();
+            var source = new ExpertResult.Observation(ref, tool, mapper.createObjectNode(), true, mapper.valueToTree(data), "[替身] 实际业务查询");
+            return new ExpertResult(ExpertResult.Status.SUCCESS, "[替身] 已完成业务查询", List.of(new ExpertResult.Fact("查询结果见业务来源", List.of(ref))),
+                    List.of(), "", List.of(source));
+        } finally { AiRequestContext.clear(); }
+    }
 }

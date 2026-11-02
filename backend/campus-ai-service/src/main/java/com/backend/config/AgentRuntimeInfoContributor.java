@@ -23,7 +23,7 @@ public class AgentRuntimeInfoContributor implements InfoContributor {
     @Override
     public void contribute(Info.Builder builder) {
         builder.withDetail("agentRuntime", Map.of(
-                "framework", "Spring AI ChatClient + Advisors",
+                "framework", "Spring AI native tool protocol + FunctionCallback + VectorStore",
                 "provider", Map.of(
                         "name", aiProviderProperties.getProvider(),
                         "chatModel", aiProviderProperties.getChat().getModel(),
@@ -31,11 +31,11 @@ public class AgentRuntimeInfoContributor implements InfoContributor {
                         "toolCallingEnabled", aiProviderProperties.isToolCallingEnabled(),
                         "openAiCompatibleBaseUrl", aiProviderProperties.getOpenaiCompatible().getBaseUrl()),
                 "memory", Map.of(
-                        "shortTerm", "PromptChatMemoryAdvisor",
-                        "longTerm", "MongoDB agent_memory",
-                        "window", properties.getMemoryWindow()),
+                        "shortTerm", "user/conversation-scoped AgentRun history and candidate evidence",
+                        "longTerm", "legacy chat: MongoDB agent_memory",
+                        "window", 4),
                 "rag", Map.of(
-                        "advisor", "QuestionAnswerAdvisor",
+                        "retrieval", "explicit searchPolicies tool with document sources",
                         "vectorStore", "Redis Vector Store",
                         "topK", properties.getRagTopK(),
                         "similarityThreshold", properties.getRagSimilarityThreshold()),
@@ -43,8 +43,12 @@ public class AgentRuntimeInfoContributor implements InfoContributor {
                         "registeredTools", TOOL_COUNT,
                         "businessBoundary", "Spring beans wrapping ActivityDto, RegistrationDto, Dashboard and UserDto services"),
                 "orchestration", Map.of(
-                        "controlPlane", "deterministic intent router + durable DAG state machine",
-                        "roles", 7,
+                        "controlPlane", "LLM Supervisor + bounded observe/act loop + structured evidence",
+                        "roles", 4,
+                        "planningMode", properties.getPlanningMode().name(),
+                        "maxSupervisorRounds", properties.getMaxSupervisorRounds(),
+                        "maxDelegations", properties.getMaxDelegations(),
+                        "maxRunTokens", properties.getMaxRunTokens(),
                         "parallelExecution", "Java 21 virtual threads",
                         "humanInTheLoop", "mandatory for registration writes",
                         "resilience", Map.of(

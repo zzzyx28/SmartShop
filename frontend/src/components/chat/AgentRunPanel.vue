@@ -10,6 +10,7 @@ const props = defineProps({
 const emit = defineEmits(['approve', 'reject']);
 
 const roleNames = {
+  SUPERVISOR: '主 Agent',
   ACTIVITY_RESEARCHER: '活动侦察员',
   REGISTRATION_SPECIALIST: '报名顾问',
   POLICY_ANALYST: '政策分析员',
@@ -23,6 +24,7 @@ const statusMeta = {
   QUEUED: ['排队中', 'muted'],
   RUNNING: ['协作中', 'running'],
   WAITING_APPROVAL: ['待审批', 'warning'],
+  WAITING_USER: ['待补充', 'warning'],
   COMPLETED: ['已完成', 'success'],
   PARTIALLY_COMPLETED: ['降级完成', 'warning'],
   FAILED: ['失败', 'danger'],
@@ -55,9 +57,13 @@ const taskState = (status) => ({
 
     <div class="run-meta">
       <span>Run {{ run.id?.slice(0, 8) }}</span>
-      <span>{{ completedCount }}/{{ visibleTasks.length }} tasks</span>
+      <span>第 {{ run.supervisorRound || 0 }} 轮 · {{ completedCount }}/{{ visibleTasks.length }} 任务</span>
     </div>
     <div class="progress-track"><i :style="{ width: `${progress}%` }"></i></div>
+    <div class="run-meta">
+      <span>{{ run.modelCalls || 0 }} 次模型调用</span>
+      <span>{{ run.tokensUsed || 0 }} tokens</span>
+    </div>
 
     <div class="task-list">
       <div v-for="task in visibleTasks" :key="task.taskId" class="task-item" :class="task.status?.toLowerCase()">
@@ -65,6 +71,13 @@ const taskState = (status) => ({
         <div class="task-copy">
           <strong>{{ roleNames[task.role] || task.role }}</strong>
           <small>{{ task.objective }}</small>
+          <small v-if="task.dependsOn?.length">基于 {{ task.dependsOn.length }} 份上游任务补查</small>
+          <details v-if="task.result" class="evidence-detail">
+            <summary>查看证据 · {{ task.result.observations?.length || 0 }} 个来源</summary>
+            <p>{{ task.result.summary }}</p>
+            <p v-for="(fact, index) in task.result.facts" :key="index">{{ fact.claim }}</p>
+            <p v-for="gap in task.result.missingInformation" :key="gap" class="evidence-gap">待确认：{{ gap }}</p>
+          </details>
         </div>
         <span class="task-state">{{ taskState(task.status) }}</span>
       </div>
@@ -73,7 +86,7 @@ const taskState = (status) => ({
     <div v-if="run.status === 'WAITING_APPROVAL'" class="approval-card">
       <span class="eyebrow">HUMAN IN THE LOOP</span>
       <strong>写操作需要你的批准</strong>
-      <p>{{ run.approvalReason }}</p>
+      <p>{{ run.operation?.displayLabel || run.approvalReason }}</p>
       <div class="approval-actions">
         <el-button size="small" @click="emit('reject')" :disabled="actionLoading">拒绝</el-button>
         <el-button size="small" type="primary" @click="emit('approve')" :loading="actionLoading">批准执行</el-button>
@@ -136,6 +149,10 @@ h2 { margin: .15rem 0 0; font-size: 1rem; color: var(--cc-ink); }
 .task-copy { min-width: 0; display: grid; gap: .15rem; }
 .task-copy strong { font-size: .78rem; color: var(--cc-ink); }
 .task-copy small { color: var(--cc-muted); font-size: .67rem; line-height: 1.35; }
+.evidence-detail { font-size: .68rem; color: var(--cc-muted); }
+.evidence-detail summary { cursor: pointer; }
+.evidence-detail p { margin: .3rem 0; line-height: 1.5; }
+.evidence-gap { color: #8a5b00; }
 .task-state { font-size: .65rem; color: var(--cc-muted); white-space: nowrap; }
 .approval-card { margin-top: .9rem; padding: .8rem; border: 1px solid #efd18a; border-radius: 10px; background: #fffaf0; }
 .approval-card strong { display: block; margin: .25rem 0; font-size: .8rem; color: #684600; }

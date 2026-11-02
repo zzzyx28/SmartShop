@@ -5,6 +5,7 @@ package com.backend.agent.domain;
  * required by its responsibility (least privilege).
  */
 public enum AgentRole {
+    SUPERVISOR("主 Agent", "动态分解任务、观察证据并决定下一步"),
     ACTIVITY_RESEARCHER("活动侦察员", "检索实时活动与票档"),
     REGISTRATION_SPECIALIST("报名顾问", "只读分析本人报名与报名诉求"),
     POLICY_ANALYST("政策分析员", "基于知识库解释规则与政策"),

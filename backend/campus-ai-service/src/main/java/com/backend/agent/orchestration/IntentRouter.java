@@ -7,16 +7,12 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Pattern;
 
-import org.springframework.stereotype.Component;
-
 import com.backend.agent.domain.AgentRole;
 import com.backend.agent.domain.RiskLevel;
 
 /**
- * Deterministic control-plane router. Business safety does not depend on an LLM
- * returning perfectly formatted planning JSON.
+ * Static routing baseline retained for offline ablation. Not used by the live Supervisor runtime.
  */
-@Component
 public class IntentRouter {
 
     private static final Pattern MUTATION_PATTERN = Pattern.compile(
@@ -76,6 +72,7 @@ public class IntentRouter {
 
     private String objectiveFor(AgentRole role) {
         return switch (role) {
+            case SUPERVISOR -> "动态规划与调度";
             case ACTIVITY_RESEARCHER -> "检索与用户问题相关的实时活动、场地和票档事实";
             case REGISTRATION_SPECIALIST -> "只读核验当前用户报名记录并明确后续操作所需参数";
             case POLICY_ANALYST -> "从知识库检索适用政策，标注缺失或冲突信息";

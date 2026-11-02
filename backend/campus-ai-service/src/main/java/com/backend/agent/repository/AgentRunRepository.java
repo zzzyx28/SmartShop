@@ -19,4 +19,6 @@ public interface AgentRunRepository extends MongoRepository<AgentRun, String> {
     List<AgentRun> findTop20ByUserIdOrderByCreatedAtDesc(Long userId);
 
     List<AgentRun> findByStatusIn(List<RunStatus> statuses);
+
+    List<AgentRun> findTop4ByUserIdAndConversationIdOrderByCreatedAtDesc(Long userId, String conversationId);
 }

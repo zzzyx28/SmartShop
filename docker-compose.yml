@@ -225,6 +225,8 @@ services:
       OPENAI_COMPATIBLE_API_KEY: "${OPENAI_COMPATIBLE_API_KEY:-dummy}"
       AI_BASE_URL: "${AI_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode}"
       AI_CHAT_MODEL: "${AI_CHAT_MODEL:-qwen-plus}"
+      AI_PROVIDER: "${AI_PROVIDER:-dashscope}"
+      AGENT_PLANNING_MODE: "${AGENT_PLANNING_MODE:-dynamic}"
       AI_EMBEDDING_MODEL: "${AI_EMBEDDING_MODEL:-text-embedding-v1}"
     depends_on:
       mysql:

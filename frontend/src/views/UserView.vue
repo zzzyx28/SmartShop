@@ -26,6 +26,7 @@ const agentEvents = ref([]);
 const approvalLoading = ref(false);
 let currentAiMessageIndex = -1;
 let lastEventSequence = 0;
+let lastFinalizedRunId = null;
 
 let pollTimer = null; // ⭐ 新增：轮询定时器
 
@@ -191,6 +192,7 @@ const updateTaskState = (agentEvent) => {
   if (!task) return;
   if (agentEvent.type === 'TASK_STARTED') task.status = 'RUNNING';
   if (['TASK_COMPLETED', 'TASK_FAILED'].includes(agentEvent.type)) {
+    if (agentEvent.payload?.task) Object.assign(task, agentEvent.payload.task);
     task.status = agentEvent.payload?.status || (agentEvent.type === 'TASK_COMPLETED' ? 'COMPLETED' : 'FAILED');
     task.attempts = agentEvent.payload?.attempts;
     task.latencyMs = agentEvent.payload?.latencyMs;
@@ -208,7 +210,10 @@ const finishAgentRun = (answer, status) => {
   if (agentRun.value) agentRun.value.status = status;
   const finalAnswer = answer || '本次 Agent 编排没有返回可用结果。';
   setCurrentAiContent(finalAnswer);
-  logMessage(finalAnswer, 'assistant');
+  if (lastFinalizedRunId !== agentRun.value?.id) {
+    lastFinalizedRunId = agentRun.value?.id;
+    logMessage(finalAnswer, 'assistant');
+  }
 };
 
 const handleAgentEvent = (agentEvent) => {
@@ -216,6 +221,25 @@ const handleAgentEvent = (agentEvent) => {
   lastEventSequence = agentEvent.sequence;
   agentEvents.value.push(agentEvent);
   updateTaskState(agentEvent);
+  if (agentRun.value) {
+    for (const field of ['modelCalls', 'tokensUsed', 'supervisorRound']) {
+      if (agentEvent.payload?.[field] !== undefined) agentRun.value[field] = agentEvent.payload[field];
+    }
+  }
+
+  if (agentEvent.type === 'SUPERVISOR_THINKING' && agentRun.value) {
+    agentRun.value.supervisorRound = agentEvent.payload?.round;
+  }
+  if (agentEvent.type === 'TASKS_DELEGATED' && agentRun.value) {
+    const tasks = agentRun.value.tasks || (agentRun.value.tasks = []);
+    for (const task of agentEvent.payload?.tasks || []) {
+      if (!tasks.some(item => item.taskId === task.taskId)) tasks.push(task);
+    }
+  }
+  if (agentEvent.type === 'RUN_NEEDS_INPUT') {
+    agentRun.value.phase = 'WAITING_USER';
+    finishAgentRun(agentEvent.payload?.answer, 'WAITING_USER');
+  }
 
   if (agentEvent.type === 'PLAN_STARTED' && agentRun.value) agentRun.value.status = 'RUNNING';
   if (agentEvent.type === 'APPROVAL_GRANTED' && agentRun.value) agentRun.value.status = 'RUNNING';
@@ -223,6 +247,8 @@ const handleAgentEvent = (agentEvent) => {
   if (agentEvent.type === 'APPROVAL_REQUIRED') {
     closeAgentStream();
     agentRun.value.status = 'WAITING_APPROVAL';
+    agentRun.value.operation = agentEvent.payload?.operation;
+    agentRun.value.approvalReason = agentEvent.payload?.reason;
     const draft = agentEvent.payload?.draftAnswer || '只读核验已完成。';
     setCurrentAiContent(`${draft}\n\n该操作会修改报名数据，请在右侧协作轨迹中批准或拒绝。`);
   }
@@ -247,7 +273,23 @@ const connectAgentEvents = (runId) => {
   if (token) params.set('token', token);
   const baseApi = import.meta.env.VITE_APP_BASE_API || '/api';
   eventSource = new EventSource(`${baseApi}/agent-runs/${runId}/events?${params.toString()}`);
-  eventSource.onopen = () => { isReceivingStream.value = true; };
+  eventSource.onopen = async () => {
+    isReceivingStream.value = true;
+    try {
+      const response = await orchestrationApi.getRun(runId);
+      if (agentRun.value?.id !== runId) return;
+      if (response.data.nextEventSequence < lastEventSequence || lastFinalizedRunId === runId) return;
+      agentRun.value = response.data;
+      if (['COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'CANCELLED', 'WAITING_USER'].includes(response.data.status)) {
+        finishAgentRun(response.data.finalAnswer, response.data.status);
+      } else if (response.data.status === 'WAITING_APPROVAL') {
+        closeAgentStream();
+        setCurrentAiContent(response.data.draftAnswer);
+      }
+    } catch (error) {
+      console.warn('同步 Agent 运行状态失败:', error);
+    }
+  };
   eventSource.onmessage = (event) => {
     try {
       handleAgentEvent(JSON.parse(event.data));
@@ -261,7 +303,7 @@ const connectAgentEvents = (runId) => {
 };
 
 const cancelActiveAgentRun = async () => {
-  if (!agentRun.value || ['COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'CANCELLED'].includes(agentRun.value.status)) return;
+  if (!agentRun.value || ['COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'CANCELLED', 'WAITING_USER'].includes(agentRun.value.status)) return;
   try {
     const response = await orchestrationApi.cancelRun(agentRun.value.id);
     agentRun.value = response.data;
@@ -282,7 +324,7 @@ const createAgentRun = async (message) => {
   agentEvents.value = [];
   lastEventSequence = 0;
   chatMessages.value.push({
-    content: '正在拆解任务并调度专职 Agent…',
+    content: '主 Agent 正在规划任务…',
     type: 'ai',
     time: new Date().toLocaleTimeString()
   });

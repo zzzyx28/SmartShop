@@ -1,723 +1,424 @@
 package com.backend.agent.orchestration;
 
-import java.time.Duration;
-import java.time.Instant;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Optional;
-import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.*;
 import java.util.function.Supplier;
-
-import org.springframework.beans.factory.annotation.Qualifier;
-import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.boot.context.event.ApplicationReadyEvent;
-import org.springframework.context.event.EventListener;
-import org.springframework.stereotype.Service;
-import org.springframework.util.StringUtils;
-
-import com.backend.agent.domain.AgentRole;
-import com.backend.agent.domain.AgentRun;
-import com.backend.agent.domain.AgentRunEvent;
-import com.backend.agent.domain.AgentTaskExecution;
-import com.backend.agent.domain.RiskLevel;
-import com.backend.agent.domain.RunStatus;
-import com.backend.agent.domain.TaskStatus;
+import com.backend.agent.domain.*;
 import com.backend.agent.repository.AgentRunRepository;
 import com.backend.config.AgentRuntimeProperties;
+import com.backend.dao.mongo.ConversationRepository;
 import com.backend.exception.ForbiddenException;
-
-import io.micrometer.core.instrument.Counter;
+import com.backend.service.AiService;
+import com.backend.util.AiRequestContext;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
-import io.micrometer.core.instrument.Timer;
-import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 import reactor.core.publisher.Flux;
 
-/**
- * Durable control plane for multi-agent runs: deterministic planning, bounded
- * parallelism, retry/timeout/circuit-breaker isolation, human approval and audit
- * events. LLM workers never own workflow state transitions.
- */
+/** The model decides what to do; this executor validates and executes bounded, persisted actions. */
 @Service
-@Slf4j
 public class AgentOrchestrationService {
-
     private final AgentRunRepository repository;
-    private final IntentRouter router;
+    private final SupervisorAgent supervisor;
     private final AgentWorker worker;
     private final AgentCircuitBreaker circuitBreaker;
     private final AgentEventStream eventStream;
     private final AgentRuntimeProperties properties;
     private final ExecutorService executor;
-    private final MeterRegistry meterRegistry;
-    private final ConcurrentHashMap<String, Object> runLocks = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, Boolean> cancellationSignals = new ConcurrentHashMap<>();
+    private final MeterRegistry metrics;
+    private final ConversationRepository conversations;
+    private final OperationDraftValidator operations;
+    private final AiService ai;
+    private final ObjectMapper mapper;
+    private final Object[] locks = java.util.stream.IntStream.range(0, 128).mapToObj(i -> new Object()).toArray();
+    private final ConcurrentHashMap<String, AgentRun> active = new ConcurrentHashMap<>();
 
-    public AgentOrchestrationService(AgentRunRepository repository,
-                                     IntentRouter router,
-                                     AgentWorker worker,
-                                     AgentCircuitBreaker circuitBreaker,
-                                     AgentEventStream eventStream,
-                                     AgentRuntimeProperties properties,
-                                     @Qualifier("agentOrchestrationExecutor") ExecutorService executor,
-                                     MeterRegistry meterRegistry) {
-        this.repository = repository;
-        this.router = router;
-        this.worker = worker;
-        this.circuitBreaker = circuitBreaker;
-        this.eventStream = eventStream;
-        this.properties = properties;
-        this.executor = executor;
-        this.meterRegistry = meterRegistry;
+    public AgentOrchestrationService(AgentRunRepository repository, SupervisorAgent supervisor, AgentWorker worker,
+            AgentCircuitBreaker circuitBreaker, AgentEventStream eventStream, AgentRuntimeProperties properties,
+            @Qualifier("agentOrchestrationExecutor") ExecutorService executor, MeterRegistry metrics,
+            ConversationRepository conversations, OperationDraftValidator operations, AiService ai, ObjectMapper mapper) {
+        this.repository = repository; this.supervisor = supervisor; this.worker = worker;
+        this.circuitBreaker = circuitBreaker; this.eventStream = eventStream; this.properties = properties;
+        this.executor = executor; this.metrics = metrics; this.conversations = conversations;
+        this.operations = operations; this.ai = ai; this.mapper = mapper;
     }
 
-    public AgentRun start(String message,
-                          String conversationId,
-                          String idempotencyKey,
-                          Long userId,
-                          String username,
-                          Integer userType) {
-        if (userId == null) {
-            throw new ForbiddenException("登录后才能启动 Agent 编排");
-        }
-        if (!StringUtils.hasText(message)) {
-            throw new IllegalArgumentException("message 不能为空");
-        }
-        String safeMessage = message.trim();
-        if (safeMessage.length() > 4_000) {
-            throw new IllegalArgumentException("message 不能超过 4000 字符");
-        }
-        String safeIdempotencyKey = normalizeIdempotencyKey(idempotencyKey);
-        Optional<AgentRun> existing = repository.findByUserIdAndIdempotencyKey(userId, safeIdempotencyKey);
+    public AgentRun start(String message, String conversationId, String key, Long userId, String username, Integer userType) {
+        if (userId == null) throw new ForbiddenException("登录后才能启动 Agent");
+        if (!StringUtils.hasText(message) || message.trim().length() > 4000) throw new IllegalArgumentException("message 必须为 1–4000 字符");
+        String idempotency = StringUtils.hasText(key) ? key.trim() : UUID.randomUUID().toString();
+        if (idempotency.length() > 128) throw new IllegalArgumentException("Idempotency-Key 不能超过 128 字符");
+        var existing = repository.findByUserIdAndIdempotencyKey(userId, idempotency);
         if (existing.isPresent()) {
+            if (!existing.get().getQuery().equals(message.trim())) throw new IllegalStateException("幂等键已用于不同问题");
             return existing.get();
         }
-
-        AgentPlan plan = router.plan(safeMessage);
-        Instant now = Instant.now();
-        List<AgentTaskExecution> tasks = plan.tasks().stream()
-                .map(this::toExecution)
-                .collect(ArrayList::new, ArrayList::add, ArrayList::addAll);
-        tasks.add(AgentTaskExecution.builder()
-                .taskId("task-review")
-                .role(AgentRole.QUALITY_REVIEWER)
-                .objective("汇总并审校专职 Agent 证据")
-                .riskLevel(RiskLevel.READ_ONLY)
-                .dependsOn(plan.tasks().stream().map(AgentPlan.PlannedTask::taskId).toList())
-                .status(TaskStatus.PENDING)
-                .build());
-
-        AgentRun run = AgentRun.builder()
-                .id(UUID.randomUUID().toString())
-                .userId(userId)
-                .username(username)
-                .userType(userType)
-                .conversationId(StringUtils.hasText(conversationId) ? conversationId.trim() : UUID.randomUUID().toString())
-                .idempotencyKey(safeIdempotencyKey)
-                .query(safeMessage)
-                .intent(plan.intent())
-                .status(RunStatus.QUEUED)
-                .approvalRequired(plan.approvalRequired())
-                .approvalReason(plan.approvalReason())
-                .tasks(tasks)
-                .createdAt(now)
-                .updatedAt(now)
-                .build();
-
-        AgentRunEvent created = appendEvent(run, "RUN_CREATED", null, null,
-                "编排运行已创建", Map.of(
-                        "intent", plan.intent(),
-                        "roles", plan.tasks().stream().map(task -> task.role().name()).toList(),
-                        "approvalRequired", plan.approvalRequired()));
-        try {
-            run = repository.save(run);
-        } catch (DataIntegrityViolationException duplicate) {
-            return repository.findByUserIdAndIdempotencyKey(userId, safeIdempotencyKey).orElseThrow(() -> duplicate);
+        String convId = StringUtils.hasText(conversationId) ? conversationId.trim() : UUID.randomUUID().toString();
+        if (convId.length() > 128) throw new IllegalArgumentException("会话标识过长");
+        conversations.findByConversationUuid(convId).ifPresent(doc -> {
+            if (!userId.equals(doc.getUserId())) throw new ForbiddenException("无权访问该会话");
+        });
+        List<AgentRun> recent = new ArrayList<>(repository.findTop4ByUserIdAndConversationIdOrderByCreatedAtDesc(userId, convId));
+        Collections.reverse(recent);
+        var history = recent.stream().filter(r -> r.getStatus().isTerminal())
+                .map(r -> new ConversationTurn(r.getQuery(), r.getFinalAnswer(), r.getPhase())).toList();
+        var contextTasks = recent.stream().flatMap(r -> r.getTasks().stream())
+                .filter(t -> t.getStatus() == TaskStatus.COMPLETED && t.getResult() != null)
+                .filter(t -> t.getRole() != AgentRole.TRANSACTION_EXECUTOR).toList();
+        if (contextTasks.size() > 8) contextTasks = contextTasks.subList(contextTasks.size() - 8, contextTasks.size());
+        var run = AgentRun.builder().id(UUID.randomUUID().toString()).userId(userId).username(username).userType(userType)
+                .conversationId(convId).idempotencyKey(idempotency).query(message.trim()).intent("DYNAMIC_SUPERVISOR")
+                .planningMode(properties.getPlanningMode().name()).status(RunStatus.QUEUED).history(history).contextTasks(new ArrayList<>(contextTasks))
+                .createdAt(Instant.now()).updatedAt(Instant.now()).build();
+        var event = append(run, "RUN_CREATED", null, AgentRole.SUPERVISOR, "主 Agent 已受理，等待动态规划", Map.of());
+        try { repository.save(run); }
+        catch (DataIntegrityViolationException duplicate) {
+            var original = repository.findByUserIdAndIdempotencyKey(userId, idempotency).orElseThrow(() -> duplicate);
+            if (!original.getQuery().equals(message.trim())) throw new IllegalStateException("幂等键已用于不同问题");
+            return original;
         }
-
+        active.put(run.getId(), run);
         eventStream.open(run.getId());
-        eventStream.publish(created);
-        runLocks.putIfAbsent(run.getId(), new Object());
-        cancellationSignals.put(run.getId(), false);
-        Counter.builder("campusclub.agent.runs")
-                .description("Multi-agent orchestration runs")
-                .tag("event", "started")
-                .register(meterRegistry)
-                .increment();
-        String runId = run.getId();
-        CompletableFuture.runAsync(() -> executeInitialPhase(runId), executor);
-        return run;
+        eventStream.publish(event);
+        metrics.counter("campusclub.agent.runs", "event", "started").increment();
+        AgentRun accepted = snapshot(run);
+        CompletableFuture.runAsync(() -> execute(run), executor);
+        return accepted;
     }
 
-    /**
-     * Replays interrupted read-only work after a process restart. A transaction
-     * task found in RUNNING state is deliberately not replayed because its commit
-     * outcome is ambiguous and requires reconciliation.
-     */
+    public AgentRun getOwnedRun(String id, Long userId) {
+        synchronized (lock(id)) { return snapshot(owned(id, userId)); }
+    }
+    private AgentRun owned(String id, Long userId) {
+        var run = active.get(id);
+        if (run != null && Objects.equals(userId, run.getUserId())) return run;
+        return repository.findByIdAndUserId(id, userId).orElseThrow(() -> new ForbiddenException("运行不存在或无权访问"));
+    }
+    public List<AgentRun> listOwnedRuns(Long userId) { return repository.findTop20ByUserIdOrderByCreatedAtDesc(userId); }
+
+    public Flux<AgentRunEvent> streamOwnedEvents(String id, Long userId, long after) {
+        synchronized (lock(id)) {
+            var run = owned(id, userId);
+            var snapshot = run.getEvents().stream().filter(e -> e.getSequence() > after).toList();
+            if (run.getStatus().isTerminal()) return Flux.fromIterable(snapshot);
+            // Capture the sink before a terminal event can remove it.
+            var live = eventStream.live(id, snapshot.stream().mapToLong(AgentRunEvent::getSequence).max().orElse(after));
+            return Flux.concat(Flux.fromIterable(snapshot), live);
+        }
+    }
+
+    public AgentRun decideApproval(String id, Long userId, boolean approved) {
+        AgentRun run;
+        synchronized (lock(id)) {
+            run = owned(id, userId);
+            if (run.getStatus().isTerminal() || (run.getApprovedAt() != null && approved)) return snapshot(run);
+            if (run.getStatus() != RunStatus.WAITING_APPROVAL || run.getOperation() == null)
+                throw new IllegalStateException("当前没有待确认的具体操作草案");
+            active.putIfAbsent(id, run);
+            if (!approved) {
+                end(run, "已拒绝操作草案，没有提交报名变更。", RunStatus.CANCELLED, "RUN_CANCELLED");
+                return snapshot(run);
+            }
+            run.setApprovedAt(Instant.now()); run.setApprovedBy(userId);
+            run.setStatus(RunStatus.RUNNING); run.setPhase(TaskPhase.EXECUTING);
+            var task = AgentTaskExecution.builder().taskId(id + ":transaction").role(AgentRole.TRANSACTION_EXECUTOR)
+                    .objective(run.getOperation().displayLabel()).riskLevel(RiskLevel.WRITE_REQUIRES_APPROVAL)
+                    .dependsOn(run.getTasks().stream().map(AgentTaskExecution::getTaskId).toList()).build();
+            run.getTasks().add(task);
+            saveEvent(run, "APPROVAL_GRANTED", task, "用户已确认具体操作草案", Map.of("operation", run.getOperation(), "task", task));
+        }
+        AgentRun approvedRun = run;
+        AgentRun response;
+        synchronized (lock(id)) { response = snapshot(run); }
+        CompletableFuture.runAsync(() -> executeOperation(approvedRun), executor);
+        return response;
+    }
+
+    public AgentRun cancel(String id, Long userId) {
+        synchronized (lock(id)) {
+            var run = owned(id, userId);
+            if (run.getStatus().isTerminal()) return snapshot(run);
+            if (run.getPhase() == TaskPhase.EXECUTING) throw new IllegalStateException("操作已提交，需等待业务回执，不能撤销在途操作");
+            end(run, "运行已取消。", RunStatus.CANCELLED, "RUN_CANCELLED");
+            return snapshot(run);
+        }
+    }
+
     @EventListener(ApplicationReadyEvent.class)
     public void recoverInterruptedRuns() {
-        List<AgentRun> interrupted;
-        try {
-            interrupted = repository.findByStatusIn(List.of(RunStatus.QUEUED, RunStatus.RUNNING));
-        } catch (Exception unavailable) {
-            return;
-        }
-        for (AgentRun run : interrupted) {
-            Object lock = lockFor(run.getId());
-            synchronized (lock) {
-                cancellationSignals.put(run.getId(), false);
-                eventStream.open(run.getId());
-                Optional<AgentTaskExecution> transaction = run.getTasks().stream()
-                        .filter(task -> task.getRole() == AgentRole.TRANSACTION_EXECUTOR)
-                        .findFirst();
-                if (transaction.isPresent() && (transaction.get().getStatus() == TaskStatus.RUNNING
-                        || transaction.get().getStatus() == TaskStatus.TIMED_OUT)) {
-                    run.setStatus(RunStatus.FAILED);
-                    run.setError("服务重启时事务执行结果不确定，已停止自动重放，请人工核对报名记录");
-                    run.setFinalAnswer(run.getError() + "。运行 ID：" + run.getId());
-                    run.setCompletedAt(Instant.now());
-                    AgentRunEvent event = appendEvent(run, "RECOVERY_REQUIRES_RECONCILIATION", transaction.get().getTaskId(),
-                            AgentRole.TRANSACTION_EXECUTOR, run.getError(), Map.of("answer", run.getFinalAnswer()));
-                    repository.save(run);
-                    eventStream.publish(event);
-                    eventStream.complete(run.getId());
-                    cleanupTerminalState(run.getId());
-                    continue;
-                }
-                run.getTasks().stream()
-                        .filter(task -> task.getStatus() == TaskStatus.RUNNING)
-                        .forEach(task -> task.setStatus(TaskStatus.PENDING));
-                AgentRunEvent event = appendEvent(run, "RUN_RECOVERED", null, null,
-                        "服务重启后恢复安全的未完成任务", Map.of());
-                repository.save(run);
-                eventStream.publish(event);
-                if (transaction.isPresent()) {
-                    CompletableFuture.runAsync(() -> executeApprovedPhase(run.getId()), executor);
-                } else {
-                    CompletableFuture.runAsync(() -> executeInitialPhase(run.getId()), executor);
-                }
+        for (var run : repository.findByStatusIn(List.of(RunStatus.QUEUED, RunStatus.RUNNING))) {
+            active.put(run.getId(), run); eventStream.open(run.getId());
+            if (!"DYNAMIC_SUPERVISOR".equals(run.getIntent())) {
+                end(run, "此运行使用旧版编排协议，请重新发起问题。", RunStatus.FAILED, "RUN_FAILED"); continue;
             }
-        }
-    }
-
-    public AgentRun getOwnedRun(String runId, Long userId) {
-        return repository.findByIdAndUserId(runId, userId)
-                .orElseThrow(() -> new ForbiddenException("运行不存在或无权访问"));
-    }
-
-    public List<AgentRun> listOwnedRuns(Long userId) {
-        return repository.findTop20ByUserIdOrderByCreatedAtDesc(userId);
-    }
-
-    public Flux<AgentRunEvent> streamOwnedEvents(String runId, Long userId, long afterSequence) {
-        AgentRun run = getOwnedRun(runId, userId);
-        List<AgentRunEvent> snapshot = run.getEvents().stream()
-                .filter(event -> event.getSequence() > afterSequence)
-                .toList();
-        long baseline = snapshot.stream()
-                .mapToLong(AgentRunEvent::getSequence)
-                .max()
-                .orElse(afterSequence);
-        Flux<AgentRunEvent> persisted = Flux.fromIterable(snapshot);
-        if (run.getStatus().isTerminal()) {
-            return persisted;
-        }
-        return Flux.concat(persisted, eventStream.live(runId, baseline));
-    }
-
-    public AgentRun decideApproval(String runId, Long userId, boolean approved) {
-        Object lock = lockFor(runId);
-        AgentRun result;
-        AgentRunEvent event;
-        synchronized (lock) {
-            AgentRun run = getOwnedRun(runId, userId);
-            if (run.getStatus() != RunStatus.WAITING_APPROVAL) {
-                if (run.getStatus().isTerminal()) {
-                    return run;
-                }
-                throw new IllegalStateException("当前运行不处于待审批状态");
-            }
-            if (!approved) {
-                cancellationSignals.put(runId, true);
-                run.setStatus(RunStatus.CANCELLED);
-                run.setFinalAnswer("已按你的选择取消本次写操作，没有修改报名数据。");
-                run.setCompletedAt(Instant.now());
-                event = appendEvent(run, "RUN_CANCELLED", null, null,
-                        "用户拒绝了写操作审批", Map.of("answer", run.getFinalAnswer()));
-                result = repository.save(run);
+            var transaction = run.getTasks().stream().filter(t -> t.getRole() == AgentRole.TRANSACTION_EXECUTOR).findFirst();
+            if (transaction.isPresent()) {
+                if (transaction.get().getStatus() == TaskStatus.RUNNING) {
+                    end(run, "操作结果待核对，请使用原操作标识 agent:" + run.getId() + " 查询报名回执。", RunStatus.PARTIALLY_COMPLETED, "RUN_COMPLETED");
+                } else CompletableFuture.runAsync(() -> executeOperation(run), executor);
             } else {
-                run.setApprovedAt(Instant.now());
-                run.setApprovedBy(userId);
+                run.getTasks().stream().filter(t -> t.getStatus() == TaskStatus.RUNNING).forEach(t -> t.setStatus(TaskStatus.PENDING));
+                saveEvent(run, "RUN_RECOVERED", null, "恢复未完成的专家任务与 Supervisor 状态", Map.of());
+                CompletableFuture.runAsync(() -> execute(run), executor);
+            }
+        }
+    }
+
+    private void execute(AgentRun run) {
+        var budget = new RunBudget(properties.getMaxRunTokens(), run.getTokensUsed());
+        int priorCalls = run.getModelCalls();
+        try {
+            synchronized (lock(run.getId())) {
+                if (run.getStatus().isTerminal()) return;
                 run.setStatus(RunStatus.RUNNING);
-                AgentTaskExecution transaction = AgentTaskExecution.builder()
-                        .taskId("task-transaction")
-                        .role(AgentRole.TRANSACTION_EXECUTOR)
-                        .objective("执行用户已批准的报名数据变更")
-                        .riskLevel(RiskLevel.WRITE_REQUIRES_APPROVAL)
-                        .dependsOn(run.getTasks().stream()
-                                .filter(task -> task.getRole() != AgentRole.QUALITY_REVIEWER)
-                                .map(AgentTaskExecution::getTaskId)
-                                .toList())
-                        .status(TaskStatus.PENDING)
-                        .build();
-                AgentTaskExecution finalReview = AgentTaskExecution.builder()
-                        .taskId("task-final-review")
-                        .role(AgentRole.QUALITY_REVIEWER)
-                        .objective("校验事务回执并生成最终答复")
-                        .riskLevel(RiskLevel.READ_ONLY)
-                        .dependsOn(List.of(transaction.getTaskId()))
-                        .status(TaskStatus.PENDING)
-                        .build();
-                run.getTasks().add(transaction);
-                run.getTasks().add(finalReview);
-                event = appendEvent(run, "APPROVAL_GRANTED", null, null,
-                        "写操作已由当前用户批准", Map.of("approvedBy", userId));
-                result = repository.save(run);
-                cancellationSignals.put(runId, false);
+                saveEvent(run, "PLAN_STARTED", null, "主 Agent 开始观察与决策", Map.of());
+            }
+            // Resume a persisted delegation before asking the model for another decision.
+            executeTasks(run, run.getTasks().stream().filter(t -> t.getStatus() == TaskStatus.PENDING).toList(), budget);
+            int invalidDecisions = 0;
+            while (!stopped(run) && run.getSupervisorRound() < properties.getMaxSupervisorRounds()) {
+                synchronized (lock(run.getId())) {
+                    run.setSupervisorRound(run.getSupervisorRound() + 1);
+                    saveEvent(run, "SUPERVISOR_THINKING", null, "主 Agent 正在检查证据并选择下一步", Map.of("round", run.getSupervisorRound()));
+                }
+                try {
+                    var context = new SupervisorAgent.Context(run.getQuery(), run.getHistory(), allEvidence(run),
+                            run.getSupervisorRound(), properties.getMaxDelegations() - run.getTasks().size(), run.getValidationFeedback());
+                    var decision = bounded(AgentRole.SUPERVISOR, () -> supervisor.decide(context, budget), 1);
+                    run.setTokensUsed(budget.used()); run.setModelCalls(priorCalls + budget.modelCalls());
+                    if (stopped(run)) return;
+                    validateDecision(run, decision);
+                    invalidDecisions = 0;
+                    run.setValidationFeedback(null);
+                    switch (decision.action()) {
+                        case DELEGATE -> {
+                            var tasks = registerTasks(run, decision);
+                            executeTasks(run, tasks, budget);
+                        }
+                        case ASK_USER -> {
+                            run.setAnswerSourceRefs(List.copyOf(decision.evidenceRefs()));
+                            end(run, decision.answer(), RunStatus.WAITING_USER, "RUN_NEEDS_INPUT"); return;
+                        }
+                        case FINISH -> {
+                            run.setAnswerSourceRefs(List.copyOf(decision.evidenceRefs()));
+                            end(run, decision.answer(), hasFailures(run) ? RunStatus.PARTIALLY_COMPLETED : RunStatus.COMPLETED, "RUN_COMPLETED"); return;
+                        }
+                        case PROPOSE_OPERATION -> {
+                            synchronized (lock(run.getId())) {
+                                run.setOperation(operations.validate(decision.operation(), allEvidence(run), run.getUserId()));
+                                run.setApprovalRequired(true); run.setApprovalReason(run.getOperation().displayLabel());
+                                run.setDraftAnswer(decision.answer()); run.setPhase(TaskPhase.READY_TO_CONFIRM); run.setStatus(RunStatus.WAITING_APPROVAL);
+                                saveEvent(run, "APPROVAL_REQUIRED", null, "请确认具体报名操作", Map.of("reason", run.getApprovalReason(),
+                                        "draftAnswer", decision.answer(), "operation", run.getOperation()));
+                            }
+                            return;
+                        }
+                    }
+                } catch (IllegalArgumentException invalid) {
+                    if (++invalidDecisions > 1) throw invalid;
+                    run.setValidationFeedback(invalid.getMessage());
+                    saveEvent(run, "DECISION_REJECTED", null, "调度参数或证据引用无效，要求主 Agent 修正", Map.of());
+                } finally {
+                    synchronized (lock(run.getId())) {
+                        run.setTokensUsed(budget.used()); run.setModelCalls(priorCalls + budget.modelCalls());
+                        repository.save(run);
+                    }
+                }
+            }
+            if (!stopped(run)) end(run, "已达到本次任务的规划轮数上限。请缩小查询范围或补充具体目标。", RunStatus.PARTIALLY_COMPLETED, "RUN_COMPLETED");
+        } catch (Exception e) {
+            if (!stopped(run)) {
+                run.setTokensUsed(budget.used()); run.setModelCalls(priorCalls + budget.modelCalls());
+                run.setError(e instanceof RunBudget.Exhausted ? e.getMessage() : e.getClass().getSimpleName());
+                end(run, e instanceof RunBudget.Exhausted ? e.getMessage() : "本次协作未能完成，请稍后重试。",
+                        e instanceof RunBudget.Exhausted ? RunStatus.PARTIALLY_COMPLETED : RunStatus.FAILED,
+                        e instanceof RunBudget.Exhausted ? "RUN_COMPLETED" : "RUN_FAILED");
             }
         }
-        eventStream.publish(event);
-        if (!approved) {
-            eventStream.complete(runId);
-            cleanupTerminalState(runId);
-            markRunMetric(RunStatus.CANCELLED);
+    }
+
+    private void validateDecision(AgentRun run, SupervisorDecision decision) {
+        if (decision == null || decision.action() == null) throw new IllegalArgumentException("缺少调度动作");
+        if (decision.action() == SupervisorDecision.Action.DELEGATE) {
+            if (decision.tasks() == null || decision.tasks().isEmpty() || decision.tasks().size() > 3
+                    || decision.tasks().size() + run.getTasks().size() > properties.getMaxDelegations())
+                throw new IllegalArgumentException("并行批次或总委派次数超过预算");
+            Set<String> available = new HashSet<>(); allEvidence(run).forEach(t -> available.add(t.getTaskId()));
+            Set<String> fingerprints = new HashSet<>(); run.getTasks().forEach(t -> fingerprints.add(fingerprint(t.getRole(), t.getObjective(), t.getDependsOn())));
+            for (var task : decision.tasks()) {
+                if (task.agent() == null || !Set.of(AgentRole.ACTIVITY_RESEARCHER, AgentRole.REGISTRATION_SPECIALIST, AgentRole.POLICY_ANALYST).contains(task.agent())
+                        || !StringUtils.hasText(task.objective()) || task.objective().length() > 1000 || task.contextTaskIds() == null
+                        || !available.containsAll(task.contextTaskIds())) throw new IllegalArgumentException("角色、子任务或上下文引用无效");
+                if (!fingerprints.add(fingerprint(task.agent(), task.objective(), task.contextTaskIds())))
+                    throw new IllegalArgumentException("检测到重复委派，请改变查询目标或结束任务");
+            }
         } else {
-            CompletableFuture.runAsync(() -> executeApprovedPhase(runId), executor);
-        }
-        return result;
-    }
-
-    public AgentRun cancel(String runId, Long userId) {
-        Object lock = lockFor(runId);
-        AgentRun result;
-        AgentRunEvent event;
-        synchronized (lock) {
-            AgentRun run = getOwnedRun(runId, userId);
-            if (run.getStatus().isTerminal()) {
-                return run;
+            if (!StringUtils.hasText(decision.answer()) || decision.answer().length() > 8000) throw new IllegalArgumentException("缺少答复或答复过长");
+            if (decision.action() == SupervisorDecision.Action.PROPOSE_OPERATION) operations.validate(decision.operation(), allEvidence(run), run.getUserId());
+            else {
+                Set<String> sources = new HashSet<>();
+                allEvidence(run).stream().filter(t -> t.getResult() != null && t.getStatus() == TaskStatus.COMPLETED)
+                        .flatMap(t -> t.getResult().observations().stream()).filter(ExpertResult.Observation::success).forEach(o -> sources.add(o.sourceRef()));
+                if (decision.evidenceRefs() == null || !sources.containsAll(decision.evidenceRefs())) throw new IllegalArgumentException("答复引用不存在的证据来源");
             }
-            cancellationSignals.put(runId, true);
-            run.setStatus(RunStatus.CANCELLED);
-            run.setFinalAnswer("运行已取消；尚未执行的 Agent 任务不会继续提交结果。");
-            run.setCompletedAt(Instant.now());
-            event = appendEvent(run, "RUN_CANCELLED", null, null,
-                    "用户取消了编排运行", Map.of("answer", run.getFinalAnswer()));
-            result = repository.save(run);
-        }
-        eventStream.publish(event);
-        eventStream.complete(runId);
-        cleanupTerminalState(runId);
-        markRunMetric(RunStatus.CANCELLED);
-        return result;
-    }
-
-    private void executeInitialPhase(String runId) {
-        AgentRun run = repository.findById(runId).orElse(null);
-        if (run == null || isCancellationRequested(runId)) {
-            return;
-        }
-        try {
-            transitionToRunning(run);
-            AgentExecutionContext context = contextOf(run);
-            List<AgentTaskExecution> specialists = run.getTasks().stream()
-                    .filter(task -> task.getRole() != AgentRole.QUALITY_REVIEWER)
-                    .filter(task -> task.getStatus() != TaskStatus.COMPLETED)
-                    .toList();
-            List<CompletableFuture<Void>> futures = specialists.stream()
-                    .map(task -> CompletableFuture.runAsync(
-                            () -> executeAndPersist(run, task, List.of(), context, false), executor))
-                    .toList();
-            CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).join();
-            if (isCancellationRequested(runId)) {
-                return;
-            }
-
-            AgentTaskExecution reviewTask = findTask(run, "task-review");
-            if (reviewTask.getStatus() != TaskStatus.COMPLETED) {
-                executeReviewAndPersist(run, reviewTask, evidenceTasks(run), context, false);
-            }
-            String answer = successfulOutput(reviewTask).orElseGet(() -> fallbackAnswer(evidenceTasks(run)));
-            if (run.isApprovalRequired()) {
-                waitForApproval(run, answer);
-            } else {
-                finish(run, answer, hasTaskFailures(run) ? RunStatus.PARTIALLY_COMPLETED : RunStatus.COMPLETED);
-            }
-        } catch (Exception exception) {
-            failRun(run, exception);
         }
     }
 
-    private void executeApprovedPhase(String runId) {
-        AgentRun run = repository.findById(runId).orElse(null);
-        if (run == null || isCancellationRequested(runId)) {
-            return;
-        }
-        try {
-            AgentExecutionContext context = contextOf(run);
-            AgentTaskExecution transaction = findTask(run, "task-transaction");
-            if (transaction.getStatus() != TaskStatus.COMPLETED) {
-                executeAndPersist(run, transaction, evidenceTasks(run), context, true);
+    private List<AgentTaskExecution> registerTasks(AgentRun run, SupervisorDecision decision) {
+        synchronized (lock(run.getId())) {
+            List<AgentTaskExecution> batch = new ArrayList<>();
+            for (var planned : decision.tasks()) {
+                var task = AgentTaskExecution.builder().taskId(run.getId() + ":task-" + (run.getTasks().size() + 1))
+                        .role(planned.agent()).objective(planned.objective()).dependsOn(List.copyOf(planned.contextTaskIds()))
+                        .round(run.getSupervisorRound()).riskLevel(RiskLevel.READ_ONLY).build();
+                run.getTasks().add(task); batch.add(task);
             }
-            if (isCancellationRequested(runId)) {
-                return;
-            }
-            if (transaction.getStatus() != TaskStatus.COMPLETED) {
-                finish(run, "操作结果待核对。请查询原操作标识 agent:" + run.getId() + "，确认报名记录后再决定下一步。", RunStatus.PARTIALLY_COMPLETED);
-                return;
-            }
-            AgentTaskExecution finalReview = findTask(run, "task-final-review");
-            if (finalReview.getStatus() != TaskStatus.COMPLETED) {
-                executeReviewAndPersist(run, finalReview, evidenceTasks(run), context, true);
-            }
-            String answer = successfulOutput(finalReview).orElseGet(() -> fallbackAnswer(evidenceTasks(run)));
-            RunStatus status = transaction.getStatus() == TaskStatus.COMPLETED && finalReview.getStatus() == TaskStatus.COMPLETED
-                    ? RunStatus.COMPLETED
-                    : RunStatus.PARTIALLY_COMPLETED;
-            finish(run, answer, status);
-        } catch (Exception exception) {
-            failRun(run, exception);
+            saveEvent(run, "TASKS_DELEGATED", null, StringUtils.hasText(decision.summary()) ? decision.summary() : "委派专家核实证据",
+                    Map.of("tasks", batch, "round", run.getSupervisorRound()));
+            return batch;
         }
     }
 
-    private void transitionToRunning(AgentRun run) {
-        AgentRunEvent event;
-        synchronized (lockFor(run.getId())) {
-            if (isCancellationRequested(run.getId())) {
-                return;
+    private void executeTasks(AgentRun run, List<AgentTaskExecution> tasks, RunBudget budget) {
+        if (tasks.isEmpty()) return;
+        // Freeze upstream input before siblings start mutating task state.
+        var upstream = allEvidence(run);
+        var futures = tasks.stream().map(task -> CompletableFuture.runAsync(() -> {
+            if (stopped(run)) return;
+            var evidence = upstream.stream().filter(t -> task.getDependsOn().contains(t.getTaskId())).toList();
+            long started = System.nanoTime();
+            synchronized (lock(run.getId())) {
+                if (stopped(run)) return;
+                task.setStatus(TaskStatus.RUNNING); task.setStartedAt(Instant.now());
+                saveEvent(run, "TASK_STARTED", task, task.getRole().getDisplayName() + "开始执行", Map.of("objective", task.getObjective()));
             }
-            run.setStatus(RunStatus.RUNNING);
-            event = appendEvent(run, "PLAN_STARTED", null, null,
-                    "专职 Agent 将按任务图并行执行", Map.of("taskCount", run.getTasks().size() - 1));
-            repository.save(run);
-        }
-        eventStream.publish(event);
-    }
-
-    private void executeAndPersist(AgentRun run,
-                                   AgentTaskExecution task,
-                                   List<AgentTaskExecution> evidence,
-                                   AgentExecutionContext context,
-                                   boolean writeApproved) {
-        if (isCancellationRequested(run.getId())) {
-            return;
-        }
-        markTaskStarted(run, task);
-        TaskResult result = invokeBounded(task.getRole(),
-                () -> worker.execute(task.getRole(), run.getQuery(), evidence, context, writeApproved));
-        applyTaskResult(run, task, result);
-    }
-
-    private void executeReviewAndPersist(AgentRun run,
-                                         AgentTaskExecution task,
-                                         List<AgentTaskExecution> evidence,
-                                         AgentExecutionContext context,
-                                         boolean mutationExecuted) {
-        if (isCancellationRequested(run.getId())) {
-            return;
-        }
-        markTaskStarted(run, task);
-        TaskResult result = invokeBounded(AgentRole.QUALITY_REVIEWER,
-                () -> worker.review(run.getQuery(), evidence, context, mutationExecuted));
-        applyTaskResult(run, task, result);
-    }
-
-    private TaskResult invokeBounded(AgentRole role, Supplier<String> invocation) {
-        Instant started = Instant.now();
-        String lastError = null;
-        TaskStatus lastStatus = TaskStatus.FAILED;
-        int attempts = 0;
-        int allowedAttempts = role == AgentRole.TRANSACTION_EXECUTOR ? 1 : properties.getMaxAttempts();
-        for (int attempt = 1; attempt <= allowedAttempts; attempt++) {
-            attempts = attempt;
-            Future<String> future = null;
             try {
-                circuitBreaker.assertCallAllowed(role);
-                future = executor.submit(io.micrometer.context.ContextSnapshot.captureAll().wrap(invocation::get));
-                String output = future.get(properties.getTaskTimeoutSeconds(), TimeUnit.SECONDS);
-                circuitBreaker.recordSuccess(role);
-                return new TaskResult(TaskStatus.COMPLETED, attempts, output, null,
-                        Duration.between(started, Instant.now()).toMillis());
-            } catch (TimeoutException timeout) {
-                if (future != null) {
-                    future.cancel(true);
+                var context = new AgentExecutionContext(run.getId(), run.getConversationId(), run.getUserId(), run.getUsername(), run.getUserType(), budget);
+                var result = bounded(task.getRole(), () -> { synchronized (lock(run.getId())) { task.setAttempts(task.getAttempts() + 1); }
+                    return worker.execute(task.getRole(), task.getObjective() + "\\n用户原问题：" + run.getQuery(), evidence, context); }, properties.getMaxAttempts());
+                synchronized (lock(run.getId())) {
+                    if (stopped(run)) return;
+                    task.setResult(result); task.setOutput(result.summary()); task.setStatus(TaskStatus.COMPLETED);
                 }
-                circuitBreaker.recordFailure(role);
-                lastStatus = TaskStatus.TIMED_OUT;
-                lastError = "Agent 执行超过 " + properties.getTaskTimeoutSeconds() + " 秒";
-                break;
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                lastError = "Agent 执行被中断";
-                break;
-            } catch (ExecutionException execution) {
-                circuitBreaker.recordFailure(role);
-                Throwable cause = execution.getCause() != null ? execution.getCause() : execution;
-                log.warn("Agent invocation failed: role={}, attempt={}, type={}",
-                        role, attempt, cause.getClass().getSimpleName());
-                lastError = safeError(cause);
-            } catch (RuntimeException exception) {
-                lastError = safeError(exception);
-                if (!(exception instanceof AgentCircuitBreaker.AgentCircuitOpenException)) {
-                    circuitBreaker.recordFailure(role);
+            } catch (Exception e) {
+                synchronized (lock(run.getId())) {
+                    if (stopped(run)) return;
+                    task.setStatus(e instanceof TaskTimedOut ? TaskStatus.TIMED_OUT : TaskStatus.FAILED);
+                    task.setError(e instanceof RunBudget.Exhausted ? e.getMessage() : e.getClass().getSimpleName());
                 }
-                break;
             }
-        }
-        return new TaskResult(lastStatus, attempts, null, lastError,
-                Duration.between(started, Instant.now()).toMillis());
+            synchronized (lock(run.getId())) {
+                if (stopped(run)) return;
+                task.setFinishedAt(Instant.now()); task.setLatencyMs(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+                saveEvent(run, task.getStatus() == TaskStatus.COMPLETED ? "TASK_COMPLETED" : "TASK_FAILED", task,
+                        task.getRole().getDisplayName() + (task.getStatus() == TaskStatus.COMPLETED ? "返回证据" : "执行失败"),
+                        Map.of("status", task.getStatus(), "attempts", task.getAttempts(), "latencyMs", task.getLatencyMs(), "task", task));
+                metrics.timer("campusclub.agent.task.duration", "role", task.getRole().name(), "status", task.getStatus().name())
+                        .record(task.getLatencyMs(), TimeUnit.MILLISECONDS);
+            }
+        }, executor)).toList();
+        CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).join();
     }
 
-    private void markTaskStarted(AgentRun run, AgentTaskExecution task) {
-        AgentRunEvent event;
-        synchronized (lockFor(run.getId())) {
-            if (isCancellationRequested(run.getId())) {
-                return;
+    private <T> T bounded(AgentRole role, Supplier<T> action, int attempts) {
+        RuntimeException last = null;
+        for (int attempt = 0; attempt < attempts; attempt++) {
+            circuitBreaker.assertCallAllowed(role);
+            Future<T> future = executor.submit(action::get);
+            try {
+                T result = future.get(properties.getTaskTimeoutSeconds(), TimeUnit.SECONDS);
+                circuitBreaker.recordSuccess(role); return result;
+            } catch (TimeoutException e) {
+                future.cancel(true); circuitBreaker.recordFailure(role); throw new TaskTimedOut();
+            } catch (InterruptedException e) {
+                future.cancel(true); Thread.currentThread().interrupt(); throw new IllegalStateException("执行被中断");
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof IllegalArgumentException invalid) throw invalid;
+                if (cause instanceof RunBudget.Exhausted exhausted) throw exhausted;
+                circuitBreaker.recordFailure(role);
+                last = cause instanceof RuntimeException runtime ? runtime : new IllegalStateException(cause);
             }
-            task.setStatus(TaskStatus.RUNNING);
-            task.setStartedAt(Instant.now());
-            event = appendEvent(run, "TASK_STARTED", task.getTaskId(), task.getRole(),
-                    task.getRole().getDisplayName() + "开始执行", Map.of("objective", task.getObjective()));
-            repository.save(run);
         }
-        eventStream.publish(event);
+        throw Objects.requireNonNull(last);
     }
 
-    private void applyTaskResult(AgentRun run, AgentTaskExecution task, TaskResult result) {
-        if (isCancellationRequested(run.getId())) {
-            return;
+    private void executeOperation(AgentRun run) {
+        var task = run.getTasks().stream().filter(t -> t.getRole() == AgentRole.TRANSACTION_EXECUTOR).findFirst().orElseThrow();
+        synchronized (lock(run.getId())) {
+            if (run.getStatus().isTerminal()) return;
+            if (task.getStatus() == TaskStatus.COMPLETED) { end(run, task.getOutput(), RunStatus.COMPLETED, "RUN_COMPLETED"); return; }
+            task.setStatus(TaskStatus.RUNNING); task.setStartedAt(Instant.now()); task.setAttempts(1);
+            saveEvent(run, "TASK_STARTED", task, "执行已确认的具体命令", Map.of());
         }
-        AgentRunEvent event;
-        synchronized (lockFor(run.getId())) {
-            if (isCancellationRequested(run.getId())) {
-                return;
+        AiRequestContext.set(new AiRequestContext.Holder(run.getUserId(), run.getUsername(), run.getUserType(), run.getId(), true));
+        try {
+            var op = run.getOperation();
+            String answer;
+            if (op.action() == OperationDraft.Action.CREATE) {
+                var receipt = ai.createRegistration(op.activityId(), op.activityCode(), op.tierName());
+                if (receipt == null || receipt.getId() == null) throw new IllegalStateException("报名回执缺少编号");
+                answer = "报名成功：" + op.displayLabel() + "。报名编号：" + receipt.getId();
+            } else { ai.cancelRegistration(op.registrationId()); answer = "已取消报名：" + op.displayLabel(); }
+            synchronized (lock(run.getId())) {
+                task.setStatus(TaskStatus.COMPLETED); task.setOutput(answer); task.setFinishedAt(Instant.now());
+                saveEvent(run, "TASK_COMPLETED", task, "业务服务已返回操作回执", Map.of("task", task, "status", task.getStatus()));
+                end(run, answer, RunStatus.COMPLETED, "RUN_COMPLETED");
             }
-            task.setStatus(result.status());
-            task.setAttempts(result.attempts());
-            task.setOutput(result.output());
-            task.setError(result.error());
-            task.setFinishedAt(Instant.now());
-            task.setLatencyMs(result.latencyMs());
-            String eventType = result.status() == TaskStatus.COMPLETED ? "TASK_COMPLETED" : "TASK_FAILED";
-            Map<String, Object> payload = new LinkedHashMap<>();
-            payload.put("status", result.status().name());
-            payload.put("attempts", result.attempts());
-            payload.put("latencyMs", result.latencyMs());
-            if (StringUtils.hasText(result.error())) {
-                payload.put("error", result.error());
+        } catch (Exception e) {
+            synchronized (lock(run.getId())) {
+                task.setStatus(TaskStatus.FAILED); task.setError(e.getClass().getSimpleName());
+                boolean uncertain = e instanceof com.backend.exception.MutationUncertainException;
+                String answer = uncertain ? "操作结果待核对，请使用原操作标识 agent:" + run.getId() + " 查询回执。" : "业务服务未确认操作成功，请核对活动状态与报名记录。";
+                saveEvent(run, "TASK_FAILED", task, answer, Map.of("task", task, "status", task.getStatus()));
+                end(run, answer, RunStatus.PARTIALLY_COMPLETED, "RUN_COMPLETED");
             }
-            event = appendEvent(run, eventType, task.getTaskId(), task.getRole(),
-                    result.status() == TaskStatus.COMPLETED
-                            ? task.getRole().getDisplayName() + "执行完成"
-                            : task.getRole().getDisplayName() + "降级失败",
-                    payload);
-            repository.save(run);
-        }
-        eventStream.publish(event);
-        Timer.builder("campusclub.agent.task.duration")
-                .description("Agent task execution latency")
-                .tag("role", task.getRole().name())
-                .tag("status", result.status().name())
-                .register(meterRegistry)
-                .record(Duration.ofMillis(result.latencyMs()));
+        } finally { AiRequestContext.clear(); }
     }
 
-    private void waitForApproval(AgentRun run, String draftAnswer) {
-        AgentRunEvent event;
-        synchronized (lockFor(run.getId())) {
-            if (isCancellationRequested(run.getId())) {
-                return;
-            }
-            run.setDraftAnswer(draftAnswer);
-            run.setStatus(RunStatus.WAITING_APPROVAL);
-            Map<String, Object> payload = new LinkedHashMap<>();
-            payload.put("reason", run.getApprovalReason());
-            payload.put("draftAnswer", draftAnswer);
-            event = appendEvent(run, "APPROVAL_REQUIRED", null, AgentRole.TRANSACTION_EXECUTOR,
-                    "需要当前用户批准后才能执行写操作", payload);
-            repository.save(run);
-        }
-        eventStream.publish(event);
+    private List<AgentTaskExecution> allEvidence(AgentRun run) {
+        List<AgentTaskExecution> tasks = new ArrayList<>(run.getContextTasks()); tasks.addAll(run.getTasks()); return List.copyOf(tasks);
     }
-
-    private void finish(AgentRun run, String answer, RunStatus status) {
-        if (isCancellationRequested(run.getId())) {
-            return;
-        }
-        AgentRunEvent event;
-        synchronized (lockFor(run.getId())) {
-            if (isCancellationRequested(run.getId())) {
-                return;
-            }
-            run.setStatus(status);
-            run.setFinalAnswer(answer);
-            run.setCompletedAt(Instant.now());
-            event = appendEvent(run, "RUN_COMPLETED", null, AgentRole.QUALITY_REVIEWER,
-                    status == RunStatus.COMPLETED ? "编排运行完成" : "编排运行降级完成",
-                    Map.of("answer", answer, "status", status.name()));
-            repository.save(run);
-        }
-        eventStream.publish(event);
-        eventStream.complete(run.getId());
-        cleanupTerminalState(run.getId());
-        markRunMetric(status);
+    private AgentRun snapshot(AgentRun run) { return mapper.convertValue(run, AgentRun.class); }
+    private boolean stopped(AgentRun run) { synchronized (lock(run.getId())) { return run.getStatus().isTerminal(); } }
+    private boolean hasFailures(AgentRun run) { return run.getTasks().stream().anyMatch(t -> t.getStatus() == TaskStatus.FAILED || t.getStatus() == TaskStatus.TIMED_OUT); }
+    private String fingerprint(AgentRole role, String objective, List<String> refs) {
+        return role + ":" + objective.replaceAll("\\s+", "").toLowerCase(Locale.ROOT) + ":" + refs.stream().sorted().toList();
     }
-
-    private void failRun(AgentRun run, Exception exception) {
-        if (run == null || isCancellationRequested(run.getId())) {
-            return;
+    private Object lock(String id) { return locks[Math.floorMod(id.hashCode(), locks.length)]; }
+    private void end(AgentRun run, String answer, RunStatus status, String event) {
+        synchronized (lock(run.getId())) {
+            if (run.getStatus().isTerminal()) return;
+            run.setStatus(status); run.setPhase(status == RunStatus.WAITING_USER ? TaskPhase.WAITING_USER : TaskPhase.FINISHED);
+            run.setFinalAnswer(answer); run.setCompletedAt(Instant.now());
+            saveEvent(run, event, null, status == RunStatus.WAITING_USER ? "等待用户补充后继续任务" : "本次协作已结束",
+                    Map.of("answer", answer, "status", status, "phase", run.getPhase(), "evidenceRefs", run.getAnswerSourceRefs(),
+                            "modelCalls", run.getModelCalls(), "tokensUsed", run.getTokensUsed(), "supervisorRound", run.getSupervisorRound()));
+            eventStream.complete(run.getId()); active.remove(run.getId());
+            metrics.counter("campusclub.agent.runs", "event", status.name().toLowerCase(Locale.ROOT)).increment();
         }
-        AgentRunEvent event;
-        synchronized (lockFor(run.getId())) {
-            run.setStatus(RunStatus.FAILED);
-            run.setError(safeError(exception));
-            run.setFinalAnswer("本次 Agent 编排未能完成，请稍后重试。运行 ID：" + run.getId());
-            run.setCompletedAt(Instant.now());
-            event = appendEvent(run, "RUN_FAILED", null, null,
-                    "编排运行失败", Map.of("error", run.getError(), "answer", run.getFinalAnswer()));
-            repository.save(run);
-        }
-        eventStream.publish(event);
-        eventStream.complete(run.getId());
-        cleanupTerminalState(run.getId());
-        markRunMetric(RunStatus.FAILED);
     }
-
-    private AgentRunEvent appendEvent(AgentRun run,
-                                      String type,
-                                      String taskId,
-                                      AgentRole role,
-                                      String message,
-                                      Map<String, Object> payload) {
-        long sequence = run.getNextEventSequence() + 1;
-        run.setNextEventSequence(sequence);
-        run.setUpdatedAt(Instant.now());
-        AgentRunEvent event = AgentRunEvent.builder()
-                .sequence(sequence)
-                .type(type)
-                .runId(run.getId())
-                .taskId(taskId)
-                .role(role)
-                .message(message)
-                .payload(payload)
-                .occurredAt(Instant.now())
-                .build();
+    private void saveEvent(AgentRun run, String type, AgentTaskExecution task, String message, Map<String, Object> payload) {
+        synchronized (lock(run.getId())) {
+            var event = append(run, type, task == null ? null : task.getTaskId(), task == null ? AgentRole.SUPERVISOR : task.getRole(), message, payload);
+            repository.save(run); eventStream.publish(event);
+        }
+    }
+    private AgentRunEvent append(AgentRun run, String type, String taskId, AgentRole role, String message, Map<String, Object> payload) {
+        run.setNextEventSequence(run.getNextEventSequence() + 1); run.setUpdatedAt(Instant.now());
+        // Snapshot payloads: later task mutations must not rewrite historical events.
+        Map<String, Object> snapshot = mapper.convertValue(payload, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {});
+        var event = AgentRunEvent.builder().sequence(run.getNextEventSequence()).type(type).runId(run.getId()).taskId(taskId)
+                .role(role).message(message).payload(snapshot).occurredAt(Instant.now()).build();
         run.getEvents().add(event);
-        int overflow = run.getEvents().size() - properties.getMaxRunEvents();
-        if (overflow > 0) {
-            run.setEvents(new ArrayList<>(run.getEvents().subList(overflow, run.getEvents().size())));
-        }
+        if (run.getEvents().size() > properties.getMaxRunEvents()) run.getEvents().removeFirst();
         return event;
     }
-
-    private AgentTaskExecution toExecution(AgentPlan.PlannedTask task) {
-        return AgentTaskExecution.builder()
-                .taskId(task.taskId())
-                .role(task.role())
-                .objective(task.objective())
-                .riskLevel(task.riskLevel())
-                .dependsOn(new ArrayList<>(task.dependsOn()))
-                .status(TaskStatus.PENDING)
-                .build();
-    }
-
-    private AgentExecutionContext contextOf(AgentRun run) {
-        return new AgentExecutionContext(run.getId(), run.getConversationId(), run.getUserId(), run.getUsername(), run.getUserType());
-    }
-
-    private List<AgentTaskExecution> evidenceTasks(AgentRun run) {
-        return run.getTasks().stream()
-                .filter(task -> task.getRole() != AgentRole.QUALITY_REVIEWER)
-                .toList();
-    }
-
-    private AgentTaskExecution findTask(AgentRun run, String taskId) {
-        return run.getTasks().stream()
-                .filter(task -> Objects.equals(taskId, task.getTaskId()))
-                .findFirst()
-                .orElseThrow(() -> new IllegalStateException("编排任务不存在：" + taskId));
-    }
-
-    private Optional<String> successfulOutput(AgentTaskExecution task) {
-        return task.getStatus() == TaskStatus.COMPLETED && StringUtils.hasText(task.getOutput())
-                ? Optional.of(task.getOutput())
-                : Optional.empty();
-    }
-
-    private String fallbackAnswer(List<AgentTaskExecution> evidence) {
-        String joined = evidence.stream()
-                .filter(task -> task.getStatus() == TaskStatus.COMPLETED && StringUtils.hasText(task.getOutput()))
-                .map(task -> task.getOutput())
-                .limit(3)
-                .reduce((left, right) -> left + "\n\n" + right)
-                .orElse("");
-        if (StringUtils.hasText(joined)) {
-            return joined;
-        }
-        return "相关专职 Agent 暂时都无法返回可靠结果，请稍后重试。";
-    }
-
-    private boolean hasTaskFailures(AgentRun run) {
-        return run.getTasks().stream().anyMatch(task -> task.getStatus() == TaskStatus.FAILED
-                || task.getStatus() == TaskStatus.TIMED_OUT);
-    }
-
-    private boolean isCancellationRequested(String runId) {
-        Boolean signal = cancellationSignals.get(runId);
-        if (signal != null) {
-            return signal;
-        }
-        try {
-            return repository.findById(runId).map(run -> run.getStatus().isTerminal()).orElse(true);
-        } catch (Exception unavailable) {
-            return false;
-        }
-    }
-
-    private void cleanupTerminalState(String runId) {
-        cancellationSignals.remove(runId);
-        runLocks.remove(runId);
-    }
-
-    private Object lockFor(String runId) {
-        return runLocks.computeIfAbsent(runId, ignored -> new Object());
-    }
-
-    private String normalizeIdempotencyKey(String value) {
-        String key = StringUtils.hasText(value) ? value.trim() : UUID.randomUUID().toString();
-        if (key.length() > 128) {
-            throw new IllegalArgumentException("Idempotency-Key 不能超过 128 字符");
-        }
-        return key;
-    }
-
-    private String safeError(Throwable throwable) {
-        String message = throwable.getMessage();
-        if (!StringUtils.hasText(message)) {
-            message = throwable.getClass().getSimpleName();
-        }
-        String redacted = message
-                .replaceAll("(?i)(api[-_ ]?key|authorization|token|secret)\\s*[:=]\\s*[^\\s,;]+", "$1=[REDACTED]")
-                .replaceAll("(?i)sk-[a-z0-9_-]{10,}", "[REDACTED]");
-        return redacted.length() > 500 ? redacted.substring(0, 500) : redacted;
-    }
-
-    private void markRunMetric(RunStatus status) {
-        Counter.builder("campusclub.agent.runs")
-                .description("Multi-agent orchestration runs")
-                .tag("event", status.name().toLowerCase())
-                .register(meterRegistry)
-                .increment();
-    }
-
-    private record TaskResult(TaskStatus status, int attempts, String output, String error, long latencyMs) {
-    }
+    private static class TaskTimedOut extends RuntimeException {}
 }

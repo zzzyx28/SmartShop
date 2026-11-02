@@ -7,6 +7,31 @@ import org.springframework.stereotype.Component;
 @ConfigurationProperties(prefix = "app.agent")
 public class AgentRuntimeProperties {
 
+    public enum PlanningMode { DYNAMIC, SINGLE_PASS, STATIC }
+    private PlanningMode planningMode = PlanningMode.DYNAMIC;
+    public PlanningMode getPlanningMode() { return planningMode; }
+    public void setPlanningMode(PlanningMode value) { planningMode = value; }
+
+    private int maxSupervisorRounds = 8;
+    private int maxDelegations = 6;
+    private int maxExpertToolCalls = 5;
+    private int maxRunTokens = 64000;
+    private int maxOutputTokens = 1600;
+    private int maxContextChars = 24000;
+
+    public int getMaxSupervisorRounds() { return maxSupervisorRounds; }
+    public void setMaxSupervisorRounds(int value) { maxSupervisorRounds = Math.max(1, Math.min(16, value)); }
+    public int getMaxDelegations() { return maxDelegations; }
+    public void setMaxDelegations(int value) { maxDelegations = Math.max(1, Math.min(12, value)); }
+    public int getMaxExpertToolCalls() { return maxExpertToolCalls; }
+    public void setMaxExpertToolCalls(int value) { maxExpertToolCalls = Math.max(1, Math.min(10, value)); }
+    public int getMaxRunTokens() { return maxRunTokens; }
+    public void setMaxRunTokens(int value) { maxRunTokens = Math.max(2048, value); }
+    public int getMaxOutputTokens() { return maxOutputTokens; }
+    public void setMaxOutputTokens(int value) { maxOutputTokens = Math.max(128, Math.min(4096, value)); }
+    public int getMaxContextChars() { return maxContextChars; }
+    public void setMaxContextChars(int value) { maxContextChars = Math.max(2048, value); }
+
     /**
      * Number of recent turns replayed by Spring AI ChatMemory advisor.
      */

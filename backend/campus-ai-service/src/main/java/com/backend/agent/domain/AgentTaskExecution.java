@@ -32,4 +32,6 @@ public class AgentTaskExecution {
     private Long latencyMs;
     private String output;
     private String error;
+    private int round;
+    private ExpertResult result;
 }

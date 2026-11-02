@@ -56,7 +56,7 @@
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | POST | `/agent-runs` | 创建持久化运行；请求头支持 `Idempotency-Key` |
-| GET | `/agent-runs/{runId}` | 获取运行、任务 DAG、状态与最终结果 |
+| GET | `/agent-runs/{runId}` | 获取动态任务图、结构化证据、规划轮数、用量与最终结果 |
 | GET | `/agent-runs/{runId}/events` | SSE 事件流；支持 `after` 和 `Last-Event-ID` 断点续传 |
 | POST | `/agent-runs/{runId}/approval` | 批准或拒绝写操作；body: `{ "approved": true }` |
 | POST | `/agent-runs/{runId}/cancel` | 取消尚未结束的运行 |
@@ -76,9 +76,13 @@ Content-Type: application/json
 }
 ```
 
-关键运行状态：`QUEUED` → `RUNNING` → `WAITING_APPROVAL`（仅写操作）→ `COMPLETED` / `PARTIALLY_COMPLETED` / `FAILED` / `CANCELLED`。
+关键运行状态：`QUEUED` → `RUNNING`，随后可进入 `WAITING_USER`（当前 run 结束，下一轮沿用会话）、`WAITING_APPROVAL`（具体操作草案），或 `COMPLETED` / `PARTIALLY_COMPLETED` / `FAILED` / `CANCELLED`。
 
-关键事件：`RUN_CREATED`、`PLAN_STARTED`、`TASK_STARTED`、`TASK_COMPLETED`、`TASK_FAILED`、`APPROVAL_REQUIRED`、`APPROVAL_GRANTED`、`RUN_COMPLETED`。
+运行新增 `planningMode`、`phase`、`supervisorRound`、`modelCalls`、`tokensUsed`、`operation`、`history`、`contextTasks`。任务新增 `round` 和结构化 `result`（事实、来源、缺失项）。`operation` 参数由服务端依据真实查询结果校验并冻结，批准接口只执行该草案。进入 `EXECUTING` 后取消接口返回冲突，不承诺回滚在途业务命令。
+
+`Idempotency-Key` 重复且问题不同时返回冲突。创建运行时校验已存在会话的归属；近期上下文按用户和会话组合读取。
+
+关键事件：`RUN_CREATED`、`PLAN_STARTED`、`SUPERVISOR_THINKING`、`TASKS_DELEGATED`、`TASK_STARTED`、`TASK_COMPLETED`、`TASK_FAILED`、`DECISION_REJECTED`、`RUN_NEEDS_INPUT`、`APPROVAL_REQUIRED`、`APPROVAL_GRANTED`、`RUN_COMPLETED`。
 
 ## 单 Agent 对话（兼容接口）
 

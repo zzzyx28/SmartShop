@@ -1,40 +1,28 @@
-# Spring AI 在 CampusClub 中的价值
+# Spring AI 与动态 Agent 运行时
 
-CampusClub 不是单轮问答机器人，而是一个带业务状态的校园活动 Agent：它需要理解用户意图、检索政策知识、调用活动/报名/统计工具、保存多轮记忆，并在高风险动作前执行确认流程。Spring AI 的意义在于把这些能力统一到 Spring Boot 的运行时里，而不是散落成脚本式的大模型调用。
+本项目的 Agent 技术重点是动态规划和证据反馈。Spring AI 提供模型协议、工具 schema、函数回调和向量检索；任务选择由 Supervisor 模型完成，动作执行与预算由 Java 管理。
 
-## 为什么不是更轻量的技术栈
+## 新链路的具体落点
 
-如果只做「输入一句话，调用一次模型，返回文本」，普通 HTTP SDK 或 Python 脚本更轻。但 CampusClub 的核心复杂度不在模型接口，而在业务编排：
-
-- **多数据源协同**：MySQL 保存活动/报名，MongoDB 保存会话与长期记忆，Redis Vector Store 保存知识库向量。
-- **多工具调用**：活动查询、报名、取消、统计、用户画像等 11 个函数工具需要统一暴露给模型，并复用已有 Spring Service 权限与事务边界。
-- **多轮上下文治理**：短期聊天窗口、长期 `agent_memory`、登录用户画像和 RAG 片段要在每次请求前组合成稳定上下文。
-- **高风险动作保护**：报名/取消不能让模型直接执行，需要通过提示词、工具边界和确认流程共同约束。
-- **可观测与可调参**：RAG topK、相似度阈值、记忆窗口、流式响应耗时需要可配置、可记录、可回归测试。
-
-轻量栈可以更快做 demo，但这些能力往往需要手写胶水代码。Spring AI 让它们成为 Spring Boot 应用的一等公民。
-
-## 当前项目如何体现 Spring AI
-
-| Spring AI 能力 | 项目落点 | 价值 |
+| 能力 | 实现 | 作用 |
 |---|---|---|
-| `ChatClient` | `AiController` 统一构建流式对话 | 屏蔽底层模型调用细节，支持 SSE 输出 |
-| `PromptChatMemoryAdvisor` | Mongo backed `ChatMemory` | 自动注入短期对话窗口 |
-| 自定义 `AgentMemoryService` | MongoDB `agent_memory` | 沉淀长期用户画像、偏好、槽位和最近意图 |
-| `QuestionAnswerAdvisor` | Redis Vector Store + 知识库切片 | 政策/FAQ 走 RAG，降低幻觉 |
-| Function Calling | `AiToolsConfig` 11 个业务工具 | 模型通过受控工具访问实时业务数据 |
-| 自定义 Advisor | `AiChatLoggingAdvisor` | 记录 conversationId、记忆窗口、RAG 参数、流式耗时 |
-| Actuator Info | `AgentRuntimeInfoContributor` | 暴露 Agent 运行时配置，便于演示与排障 |
+| 原生 tool calling | Spring AI `OpenAiApi` | 一次调用返回一个动作，不解析自由文本计划 |
+| 工具 schema | `BeanOutputConverter`、`FunctionCallbackContext` | 从 Java 类型与函数 Bean 生成协议 |
+| 领域工具 | `AiToolsConfig` 的只读子集 | 专家复用已有业务查询，角色权限可验证 |
+| RAG | `searchPolicies` + `VectorStore` | 显式检索原文、文档 ID 和元数据，并记录来源 |
+| 专家输出 | `submitEvidence` 原生工具 | 返回事实、引用、缺失信息与后续建议 |
+| 动态控制 | `SpringAiSupervisor`、`AgentOrchestrationService` | 并行委派、观察后补查、澄清与结束 |
+| 多轮状态 | MongoDB `AgentRun` | 继承近期问答、候选与来源，不靠关键词摘要猜指代 |
+| 调用核算 | `RunBudget` | 并行共享预算，逐次记录模型调用与 usage |
 
-## 可在简历中强调的表达
+Spring AI 1.0.0-M2 的高层 ChatModel 会自动递归执行工具。新链路选择低层 API，使循环、次数和 Observation 均可由项目代码显式控制。旧 `AiController` 的 ChatClient、ChatMemory Advisor 与 QuestionAnswerAdvisor 保留为兼容路径，不能混同于新链路的核心实现。
 
-> 基于 Spring AI 构建校园活动 Agent Runtime，整合 ChatClient、ChatMemory Advisor、QuestionAnswerAdvisor、Function Calling 与自定义 Advisor，实现 RAG 知识问答、业务工具编排、MongoDB 双层记忆、流式响应与运行时可观测；相比简单 SDK 调用，系统将模型能力纳入 Spring Boot 的配置、服务、日志和权限边界，支持可维护的生产级 Agent 架构。
+## 面试可讲的取舍
 
-## 后续可量化指标
+1. 模型负责动态选择动作，Java 校验角色、来源和预算；避免把静态路由包装成主 Agent。
+2. 记录真实工具 Observation，再允许模型解释；来源校验可以发现伪造引用，语义忠实度另做评测。
+3. 专家只有两层，固定角色和受限工具；复杂度集中在反馈与重新规划。
+4. 写操作以具体草案确认，之后由 Java 执行；回答成功依据业务回执。
+5. 使用静态路由、单次模型规划、动态反馈三种消融模式，同时观察质量和调用成本。
 
-- 工具调用准确率
-- RAG 命中率与答案忠实度
-- 长期记忆字段提取准确率
-- 多步任务完成率
-- 危险操作误执行率
-- 首 token 延迟、完整响应耗时、工具调用耗时、RAG 检索耗时
+实现、限制与实验说明见 [多 Agent 设计](MULTI_AGENT_ARCHITECTURE.md)。真实模型效果数字应在固定数据快照的评测完成后填写，离线 mock 测试不代表语义准确率。

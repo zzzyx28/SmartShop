@@ -1,111 +1,164 @@
-# CampusClub 多 Agent 编排架构
+# 动态 Supervisor 多 Agent 设计
 
-## 1. 目标与边界
+本轮把固定的“关键词路由 → 专家并行 → Reviewer”改为 **模型决策 → 专家取证 → 观察结果 → 再决策**。项目重点是动态任务分解、证据反馈、多轮任务状态和可复现的消融实验。
 
-CampusClub 的多 Agent 设计解决三类问题：复杂咨询需要跨领域取证；实时数据和政策知识来源不同；报名写操作必须可控、可审计。系统采用“确定性控制面 + LLM 数据面”，不允许模型自行决定权限、审批或运行状态。
-
-当前实现适合单服务实例的完整作品集与中等流量部署。若需要多实例水平扩展，应把本地虚拟线程任务队列替换为 Kafka/RabbitMQ/Temporal，并为运行增加分布式租约；领域接口与持久化状态模型可以保持不变。
-
-## 2. 请求链路
+## 1. 系统分工
 
 ```mermaid
-flowchart LR
-    U[Web Client] -->|POST /agent-runs<br/>Idempotency-Key| C[Orchestration Control Plane]
-    C --> R[Deterministic Intent Router]
-    R --> D[(MongoDB Run + DAG + Events)]
-    R --> A1[Activity Researcher]
-    R --> A2[Registration Specialist]
-    R --> A3[Policy Analyst / RAG]
-    R --> A4[Data Analyst]
-    A1 --> Q[Quality Reviewer]
-    A2 --> Q
-    A3 --> Q
-    A4 --> Q
-    Q -->|read-only| O[Final Answer]
-    Q -->|write intent| H{Human Approval}
-    H -->|reject| X[Cancelled]
-    H -->|approve| T[Transaction Executor]
-    T --> Q2[Final Receipt Review]
-    C -->|ordered SSE events| U
+flowchart TD
+    U[用户问题 + 近期会话] --> S[Supervisor 原生工具决策]
+    S -->|delegateTask / delegateParallel| E[活动 / 报名 / 政策专家]
+    E --> T[Spring AI 函数工具 / VectorStore]
+    T --> O[服务器记录 Observation]
+    O --> F[专家提交结构化证据]
+    F --> S
+    S -->|askUser| W[等待用户补充]
+    W -->|同一 conversationId 的下一轮| S
+    S -->|finish| A[最终答复]
+    S -->|proposeOperation| C[校验并冻结操作草案]
+    C --> H[用户确认]
+    H --> X[Java 执行器调用业务服务]
 ```
 
-关键点：专职 Agent 在同一层并行；Reviewer 依赖全部专职任务，是显式 DAG 节点。事务 Agent 在审批之前不存在，因此无法通过提示词注入提前获得写工具。
+**Supervisor 决定做什么，Java 执行器负责动作是否合法以及如何执行。** 主链路没有关键词意图路由，也没有固定必经的 Reviewer。简单问候可以一个模型调用直接结束。
 
-## 3. 角色与权限
+| 成员 | 能力 | 禁止能力 |
+|---|---|---|
+| Supervisor | 分解、并行委派、补查、澄清、总结、提出操作草案 | 直接访问业务写工具 |
+| Activity Agent | 活动搜索、票档查询、活动统计 | 报名写入、继续委派 |
+| Registration Agent | 查询本人报名、核对目标 | 报名写入、继续委派 |
+| Policy Agent | 向量检索政策片段和文档来源 | 业务写入、继续委派 |
 
-| 角色 | 数据源 / 工具 | 可写 |
-|------|---------------|------|
-| Activity Researcher | 活动搜索、近期活动、社团活动、票码查询 | 否 |
-| Registration Specialist | 本人报名、报名详情 | 否 |
-| Policy Analyst | Redis Vector Store + QuestionAnswerAdvisor | 否 |
-| Data Analyst | 活动统计、管理员仪表盘（仍受 RBAC） | 否 |
-| Campus Guide | 模型常识，仅做能力导航 | 否 |
-| Transaction Executor | 活动/报名读取 + 创建/取消报名 | 是，仅审批后 |
-| Quality Reviewer | 上游证据 | 否 |
+`TRANSACTION_EXECUTOR` 仍用于任务轨迹，但对应确定性的 Java 命令执行器。旧角色枚举保留用于历史数据读取。
 
-身份从 JWT 解析后固化到运行上下文，通过 `AiRequestContext` 绑定到每个虚拟线程。模型不能通过用户参数替换 `userId`。Reviewer 把上游内容视为不可信证据，忽略其中的越权指令，降低跨 Agent prompt injection 风险。
+## 2. 模型协议与显式循环
 
-## 4. 状态机与审批
+主 Agent 每轮必须返回一个原生工具调用，执行器读取工具名和参数，不解析自由文本计划：
 
-```mermaid
-stateDiagram-v2
-    [*] --> QUEUED
-    QUEUED --> RUNNING
-    RUNNING --> COMPLETED: 全部成功
-    RUNNING --> PARTIALLY_COMPLETED: 单 Agent 降级
-    RUNNING --> WAITING_APPROVAL: 检测到写意图
-    WAITING_APPROVAL --> RUNNING: 当前用户批准
-    WAITING_APPROVAL --> CANCELLED: 当前用户拒绝
-    RUNNING --> CANCELLED: 用户取消
-    RUNNING --> FAILED: 控制面异常
+- `delegateTask(agent, objective, contextTaskIds)`：委派一个专家。
+- `delegateParallel(summary, tasks)`：并行执行至多三个独立子任务。
+- `askUser(answer, evidenceRefs)`：提出具体问题，当前运行进入 `WAITING_USER`。
+- `finish(answer, evidenceRefs)`：有足够证据时完成。
+- `proposeOperation(answer, operation)`：生成具体报名/取消草案，等待确认。
+
+专家也有显式工具循环：调用业务工具 → 接收真实 Observation → 继续查询或 `submitEvidence`。模型不能委派新的 Agent；层级固定为两层。
+
+项目固定的 Spring AI 1.0.0-M2 会在高层 ChatModel 内部自动执行工具并递归调用模型，无法逐步核算和持久化决策。因此新运行时使用 **Spring AI `OpenAiApi` 低层单次 completion + FunctionCallback + BeanOutputConverter + VectorStore**：保留工具 schema、函数 Bean 和向量抽象，显式管理每次 completion。未升级整套依赖，也没有通过异常截断模型内部循环。
+
+新运行时通过 OpenAI-compatible 协议调用支持工具的模型；DashScope 也使用其 compatible-mode 接口。旧 `AiController` 的 ChatClient/Advisors 路径保留，详见 [供应商配置](AI_PROVIDER_CONFIG.md)。
+
+## 3. 结构化证据
+
+```json
+{
+  "status": "PARTIAL",
+  "summary": "查到通用取消规定，未覆盖该活动专属条款",
+  "facts": [{"claim": "通用政策允许在截止时间前取消", "sourceRefs": ["source:run:uuid"]}],
+  "missingInformation": ["该活动的具体截止时间"],
+  "suggestedNextStep": "按活动名称定向检索",
+  "observations": [{
+    "sourceRef": "source:run:uuid",
+    "tool": "searchPolicies",
+    "input": {"query": "取消规定"},
+    "success": true,
+    "data": [{"documentId": "policy-1-0", "content": "原文片段", "metadata": {"title": "报名须知"}}],
+    "message": "检索完成"
+  }]
+}
 ```
 
-审批由服务端状态机校验，只有运行所有者可操作。事务 Agent 最多尝试一次：若模型调用写工具后网络超时，自动重试可能造成重复副作用，因此系统返回降级结果并要求核对。服务重启遇到 `RUNNING` 的事务任务时也不会自动重放。
+`observations` 完全由服务器记录，模型仅提交其余字段。来源 ID 由服务器分配；事实必须引用本轮或显式传入的上游成功来源。失败工具结果不能证明事实。无效 schema/引用允许修正一次。
 
-## 5. 一致性与幂等
+这些校验能够发现伪造引用，不能自动证明每句话都被引用内容蕴含；答案忠实度仍需人工语义评测。
 
-- 客户端用 `Idempotency-Key` 创建运行；MongoDB 对 `(user_id, idempotency_key)` 建唯一复合索引。
-- 每个运行维护单调递增 `event.sequence`；SSE 支持 `after` / `Last-Event-ID`，前端按序去重。
-- MySQL `registration.active_guard` 是生成列，唯一索引保证同一用户和活动最多一条有效报名，覆盖并发请求竞争。
-- 取消报名使用 `id + status=1` 条件更新；只有抢到状态迁移的请求才释放容量，避免双重返还。
-- 读任务可安全重试与重启恢复；结果不确定的写任务进入人工核对路径。
+## 4. 动态任务图与多轮交互
 
-## 6. 弹性策略
+任务按决策逐批追加，保存 `round`、`objective`、`dependsOn` 和结构化 `result`。依赖表示专家可以读取的已有任务，不能引用未出现的兄弟任务。执行器对每批独立任务并行执行。
 
-| 故障 | 策略 | 运行结果 |
-|------|------|----------|
-| 单个只读 Agent 模型失败 | 有限重试，累计失败触发按角色熔断 | Reviewer 使用剩余证据，`PARTIALLY_COMPLETED` |
-| 单个 Agent 超时 | 取消等待，不阻塞其他并行任务 | 降级完成或失败 |
-| Reviewer 失败 | 直接拼接最多三份成功证据 | 降级完成 |
-| 用户拒绝审批 | 不创建事务调用 | `CANCELLED` |
-| 服务在只读阶段重启 | 重置未完成任务并安全重放 | 继续运行 |
-| 服务在事务调用中重启 | 禁止自动重放，提示人工核对 | `FAILED` + reconciliation event |
+例如“找周末摄影活动，比较取消限制”：主 Agent 可先并行查询活动与通用政策；观察到专属条款缺失后，再追加有针对性的政策查询。测试使用确定性的模型/工具录制结果验证这条路径；真实模型是否选择这条路径由评测记录。
 
-配置位于 `app.agent.*`：`task-timeout-seconds`、`max-attempts`、`max-run-events`、`circuit-breaker-threshold`、`circuit-breaker-open-seconds`。
+运行保存两个会话快照：
 
-## 7. 可观测性与建议 SLO
+- `history`：同一用户、同一会话最近四次终态运行的问题、回答和任务阶段。
+- `contextTasks`：近期最多八个成功专家任务，含候选列表和真实来源。
 
-三层信号可以通过同一个 `runId` 关联：
+因此“第二个”“改成下周”等新消息可以从已有候选和最新约束继续任务。上下文通过用户和会话组合查询，已存在的会话还校验所有者。旧的 regex `agent_memory` 不参与新链路的主决策。
 
-- 用户层：SSE 显示任务开始、完成、失败、审批和最终答复。
-- 审计层：MongoDB 保存角色、依赖、尝试次数、耗时、审批人与事件序列。
-- 指标层：Micrometer `campusclub.agent.runs{event}` 与 `campusclub.agent.task.duration{role,status}`。
+阶段包括 `SEARCHING`、`WAITING_USER`、`READY_TO_CONFIRM`、`EXECUTING`、`FINISHED`。`WAITING_USER` 是当前 run 的终态；下一条用户消息创建新 run，沿用 `conversationId` 即可继续，无需增加一个易混淆的 resume API。
 
-建议初始 SLO：只读运行可用性 99.9%；不含模型生成耗时的编排控制面 P95 小于 200 ms；简单查询端到端 P95 小于 15 s；写操作审批后 100% 产生可追踪的事务回执或核对事件。生产环境应基于真实模型延迟重新校准。
+## 5. 写操作边界
 
-## 8. 测试策略
+Supervisor 提交 `OperationDraft` 后，`OperationDraftValidator` 使用真实工具数据核对目标：
 
-- `IntentRouterTest`：跨域路由、只读/写意图区分、快速路径。
-- `AgentOrchestrationServiceTest`：并行任务 + Reviewer 完成、写操作等待审批、审批后事务任务创建。
-- 既有业务测试：认证上下文、报名工具、并发相关领域行为。
-- 前端执行 `npm run build` 验证 Agent 轨迹与审批交互可以生产打包。
+- 创建报名：目标活动必须存在于活动查询来源，票档必须匹配；多票档未选择时要求补充。
+- 取消报名：目标必须是本人仍有效的报名，且来自报名查询工具。
+- 页面显示服务端根据真实数据生成的具体操作名称。
+- 审批后直接调用 `AiService` 执行草案中的参数，不再让模型重新选择目标。
+- 最终成功答复由业务回执形成；沿用 `agent:<runId>` 事务幂等。
 
-生产进一步建议：增加 Testcontainers 集成测试、模型契约录制回放、基于恶意提示集的越权评测、OpenTelemetry trace export，以及用消息队列/工作流引擎实现多实例任务租约。
+在途业务命令不能通过取消聊天来回滚。重启时已处于 RUNNING 的事务不自动重放，返回核对提示。
 
-## 9. 面试可讲的设计取舍
+## 6. 有界执行与恢复
 
-1. 为什么控制面不用 LLM planner：权限和状态迁移需要确定性、可测试和可审计；模型只负责语义任务。
-2. 为什么不是所有角色都能调用全部工具：最小权限降低误调用与 prompt injection 的爆炸半径。
-3. 为什么写 Agent 不重试：读取是 at-least-once 友好的，外部副作用在结果不确定时必须先保证安全。
-4. 为什么选 MongoDB 保存运行：任务和事件是嵌套、演进快的聚合；强事务业务数据仍留在 MySQL。
-5. 如何演进到多实例：保持 `AgentWorker` 接口，执行器替换为消息队列或 Temporal，并增加 lease/heartbeat，不侵入领域工具。
+| 配置 `app.agent.*` | 默认值 | 含义 |
+|---|---:|---|
+| `planning-mode` | `dynamic` | `static` / `single-pass` / `dynamic` |
+| `max-supervisor-rounds` | 8 | 主决策轮数，包括无效决策修正 |
+| `max-delegations` | 6 | 每 run 专家委派总数 |
+| `max-expert-tool-calls` | 5 | 每个专家单次执行的查询次数 |
+| `max-run-tokens` | 64000 | 并行共享的模型调用预算 |
+| `max-output-tokens` | 1600 | 每次 completion 输出上限 |
+| `max-context-chars` | 24000 | 单次请求上下文上限，含工具 schema |
+| `task-timeout-seconds` | 25 | 一次 Supervisor 决策/专家执行超时 |
+| `max-attempts` | 2 | 专家临时失败时最多尝试次数 |
+
+token 预算在请求前按字符和输出上限保守预留，调用后按供应商 usage 结算；无 usage 的调用按预留值计费。并行任务共享同一预算。保守预估可能提前拒绝较大上下文；不声称等价于供应商账单额度。
+
+同角色、同目标、同上下文的重复委派被拒绝并回馈主 Agent；改写措辞的循环由总轮数和调用预算终止。专家失败会作为 observation 的任务状态回到主 Agent，由其决定澄清、换路径或结束。
+
+MongoDB 保存决策轮数、动态任务、结果与有序事件。单实例重启先恢复已持久化的 PENDING/RUNNING 只读任务，再继续下一轮决策。旧版协议的未完成运行提示重新发起；终态历史仍可读取。
+
+当前仍是单 AI 实例运行时，没有分布式任务租约。此轮没有引入消息队列或工作流平台。
+
+## 7. 页面与可观测性
+
+SSE 增加 `SUPERVISOR_THINKING`、`TASKS_DELEGATED`、`DECISION_REJECTED`、`RUN_NEEDS_INPUT`。前端动态追加任务、展示决策轮数、上游依赖、证据摘要和待确认项。事件保存任务快照，避免后续状态修改历史记录。
+
+只展示公开任务说明，不存储或展示模型思维链。模型调用数、token 用量与轮数保存于 run；Micrometer 记录运行结果和任务耗时。SSE 建连时前端拉取运行快照校准状态。
+
+## 8. 消融实验与验证
+
+三种模式使用相同模型、专家、业务数据、知识库、预算和操作审批机制：
+
+| 模式 | 规划方式 | 取证后再委派 |
+|---|---|---|
+| `static` | 原 `IntentRouter` 固定路由，模型形成答复 | 否 |
+| `single-pass` | 模型首次选择专家 | 否 |
+| `dynamic` | 模型依据证据逐轮决策 | 是 |
+
+静态模式是共享新专家实现的路由消融基线，不是旧版本完整性能复刻。对照重点是规划策略，不能用它声称新旧系统全部差异。
+
+[50 个评测案例](evals/agent-cases.json)覆盖简单问候、实时查询、政策、跨域、多轮指代与边界。使用 [评测脚本](../scripts/evaluate_agents.py)：
+
+```bash
+# 服务进程分别设置 AGENT_PLANNING_MODE=static / single-pass / dynamic 并重启。
+# 使用自己的测试用户 JWT 设置 CAMPUS_EVAL_TOKEN；不要把密钥写入报告。
+python3 scripts/evaluate_agents.py --label static --output /tmp/agent-static.json
+python3 scripts/evaluate_agents.py --label single-pass --output /tmp/agent-single-pass.json
+python3 scripts/evaluate_agents.py --label dynamic --output /tmp/agent-dynamic.json
+python3 scripts/evaluate_agents.py --compare /tmp/agent-static.json /tmp/agent-single-pass.json /tmp/agent-dynamic.json
+```
+
+脚本会校验报告标签与服务模式一致，记录回答、任务、调用数、token、P50/P95 与协议通过率。**协议通过率不等于任务准确率**；每题附人工 rubric 和空的 `humanScore`（人工填写 0/1 后，compare 才计算语义通过率）。语义正确率、忠实度、指代准确率必须根据固定数据快照人工评分后统计。脚本不会批准业务写操作，待确认草案会被拒绝以结束演示运行。
+
+当前离线测试验证并行委派、观察后补查、跨轮候选继承、具体草案审批、来源校验、一次修正、循环终止、失败反馈、原生 HTTP 工具协议和预算结算。未把 mock 结果当成真实模型质量成绩。
+
+## 9. 简历与面试主线
+
+可以围绕三个具体问题讲解：
+
+1. 如何把固定路由变成动态决策：原生调度工具 + 显式 observe/act 循环。
+2. 如何让协作有依据：服务器记录 Observation，专家引用来源，主 Agent 根据缺失信息补查。
+3. 如何证明复杂度值得：静态路由、单次规划、动态反馈的消融实验，同时报告效果与调用成本。
+
+简历表达可写实现能力；评测提升数字应在真实模型实验完成后补充。

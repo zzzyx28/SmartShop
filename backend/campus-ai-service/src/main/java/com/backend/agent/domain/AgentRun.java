@@ -49,6 +49,7 @@ public class AgentRun {
 
     private String query;
     private String intent;
+    private String planningMode;
     private RunStatus status;
 
     @Field("approval_required")
@@ -77,8 +78,22 @@ public class AgentRun {
 
     @Field("final_answer")
     private String finalAnswer;
+    @Builder.Default
+    private List<String> answerSourceRefs = new ArrayList<>();
 
     private String error;
+
+    @Builder.Default
+    private TaskPhase phase = TaskPhase.SEARCHING;
+    private int supervisorRound;
+    private int modelCalls;
+    private long tokensUsed;
+    private String validationFeedback;
+    private OperationDraft operation;
+    @Builder.Default
+    private List<ConversationTurn> history = new ArrayList<>();
+    @Builder.Default
+    private List<AgentTaskExecution> contextTasks = new ArrayList<>();
 
     @Field("created_at")
     private Instant createdAt;
