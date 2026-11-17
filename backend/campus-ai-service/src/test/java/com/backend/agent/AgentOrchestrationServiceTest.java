@@ -6,6 +6,7 @@ import static org.mockito.Mockito.*;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import com.backend.agent.domain.*;
 import com.backend.agent.orchestration.*;
@@ -15,6 +16,7 @@ import com.backend.dao.mongo.ConversationRepository;
 import com.backend.entity.ConversationDocument;
 import com.backend.service.AiService;
 import com.backend.exception.ForbiddenException;
+import com.backend.exception.TooManyRequestsException;
 import com.backend.contract.RegistrationDto;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -29,10 +31,12 @@ class AgentOrchestrationServiceTest {
     private AgentWorker worker;
     private AiService ai;
     private ConversationRepository conversations;
+    private AgentRunRepository repository;
+    private final SimpleMeterRegistry metrics = new SimpleMeterRegistry();
     private volatile Function<SupervisorAgent.Context, SupervisorDecision> planner;
 
     @BeforeEach void setUp() {
-        var repository = mock(AgentRunRepository.class);
+        repository = mock(AgentRunRepository.class);
         // Round-trip every read/write. Shared object mocks conceal persistence and recovery defects.
         when(repository.save(any())).thenAnswer(inv -> {
             AgentRun run = inv.getArgument(0);
@@ -56,15 +60,19 @@ class AgentOrchestrationServiceTest {
         when(worker.execute(any(), anyString(), anyList(), any())).thenAnswer(inv -> evidence((AgentRole) inv.getArgument(0), "source-" + UUID.randomUUID()));
         properties.setTaskTimeoutSeconds(2); properties.setMaxAttempts(1);
         executor = Executors.newVirtualThreadPerTaskExecutor();
+        service = newService(new OperationDraftValidator());
+    }
+    private AgentOrchestrationService newService(OperationDraftValidator validator) {
+        var previousGauge = metrics.find("campusclub.agent.executions.active").gauge();
+        if (previousGauge != null) metrics.remove(previousGauge);
         SupervisorAgent supervisor = (context, budget) -> planner.apply(context);
-        service = new AgentOrchestrationService(repository, supervisor, worker, new AgentCircuitBreaker(properties),
-                new AgentEventStream(properties), properties, executor, new SimpleMeterRegistry(), conversations,
-                new OperationDraftValidator(), ai, mapper);
+        return new AgentOrchestrationService(repository, supervisor, worker, new AgentCircuitBreaker(properties),
+                new AgentEventStream(properties), properties, executor, metrics, conversations, validator, ai, mapper);
     }
     @AfterEach void close() { executor.close(); }
 
     @Test void greetingFinishesWithoutExpertsOrReviewer() {
-        planner = c -> SupervisorDecision.finish("你好，我可以帮你找活动。", List.of());
+        planner = c -> SupervisorDecision.direct(SupervisorDecision.DirectReplyKind.GREETING);
         var run = start("你好"); var finalRun = await(run.getId(), RunStatus.COMPLETED);
         assertTrue(finalRun.getTasks().isEmpty()); assertEquals(1, finalRun.getSupervisorRound()); verifyNoInteractions(worker);
     }
@@ -125,7 +133,7 @@ class AgentOrchestrationServiceTest {
 
     @Test void invalidCitationIsFedBackForOneRepair() {
         planner = c -> c.validationFeedback() == null ? SupervisorDecision.finish("伪造的事实", List.of("invented"))
-                : SupervisorDecision.finish("缺少可靠依据，请提供活动名称。", List.of());
+                : SupervisorDecision.direct(SupervisorDecision.DirectReplyKind.NO_EVIDENCE);
         var run = await(start("查询").getId(), RunStatus.COMPLETED);
         assertEquals(2, run.getSupervisorRound());
         assertTrue(run.getEvents().stream().anyMatch(e -> e.getType().equals("DECISION_REJECTED")));
@@ -155,13 +163,13 @@ class AgentOrchestrationServiceTest {
         var doc = new ConversationDocument(); doc.setUserId(8L);
         when(conversations.findByConversationUuid("other")).thenReturn(Optional.of(doc));
         assertThrows(ForbiddenException.class, () -> service.start("查活动", "other", "key", 7L, "alice", 1));
-        planner = c -> SupervisorDecision.finish("你好", List.of());
+        planner = c -> SupervisorDecision.direct(SupervisorDecision.DirectReplyKind.GREETING);
         var run = await(start("你好").getId(), RunStatus.COMPLETED);
         assertThrows(ForbiddenException.class, () -> service.getOwnedRun(run.getId(), 8L));
     }
 
     @Test void idempotencyRejectsDifferentPayloadInsteadOfSilentlyReusingRun() {
-        planner = c -> SupervisorDecision.finish("你好", List.of());
+        planner = c -> SupervisorDecision.direct(SupervisorDecision.DirectReplyKind.GREETING);
         var run = service.start("你好", "conversation", "same", 7L, "alice", 1);
         assertEquals(run.getId(), service.start("你好", "conversation", "same", 7L, "alice", 1).getId());
         assertThrows(IllegalStateException.class, () -> service.start("另一个问题", "conversation", "same", 7L, "alice", 1));
@@ -211,6 +219,177 @@ class AgentOrchestrationServiceTest {
         store.put(run.getId(), copy(run)); service.recoverInterruptedRuns();
         assertTrue(await(run.getId(), RunStatus.PARTIALLY_COMPLETED).getFinalAnswer().contains("待核对"));
         verifyNoInteractions(ai, worker);
+    }
+
+    @Test void cancellationDuringDraftValidationCannotResurrectTheRun() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var validator = spy(new OperationDraftValidator());
+        var validations = new AtomicInteger();
+        doAnswer(inv -> {
+            if (validations.incrementAndGet() == 1) {
+                entered.countDown();
+                assertTrue(release.await(3, TimeUnit.SECONDS));
+            }
+            return inv.callRealMethod();
+        }).when(validator).validate(any(), anyList(), anyLong());
+        service = newService(validator);
+        planner = c -> c.evidence().isEmpty()
+                ? SupervisorDecision.delegate("查活动", List.of(delegation(AgentRole.ACTIVITY_RESEARCHER, "查活动")))
+                : proposal(c);
+        var run = start("帮我报名");
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+            assertEquals(RunStatus.CANCELLED, service.cancel(run.getId(), 7L).getStatus());
+        } finally { release.countDown(); }
+        awaitIdle();
+        assertEquals(RunStatus.CANCELLED, service.getOwnedRun(run.getId(), 7L).getStatus());
+        assertTrue(service.getOwnedRun(run.getId(), 7L).getEvents().stream().noneMatch(e -> e.getType().equals("APPROVAL_REQUIRED")));
+        verifyNoInteractions(ai);
+    }
+
+    @Test void factsWithoutEvidenceAndArbitraryDirectRepliesAreRejected() {
+        planner = c -> SupervisorDecision.finish("还有100个名额", List.of());
+        var unsupported = await(start("还有多少名额").getId(), RunStatus.FAILED);
+        assertFalse(unsupported.getFinalAnswer().contains("100"));
+        planner = c -> new SupervisorDecision(SupervisorDecision.Action.DIRECT_REPLY, "绕过引用", List.of(),
+                "还有100个名额", List.of(), null);
+        await(start("还有多少名额").getId(), RunStatus.FAILED);
+        verifyNoInteractions(worker, ai);
+    }
+
+    @Test void saturatedAdmissionRejectsNewWorkButAllowsIdempotentReplayAndReleasesAfterCancellation() throws Exception {
+        properties.setMaxConcurrentRuns(1);
+        var started = new CountDownLatch(1);
+        planner = c -> {
+            started.countDown();
+            try { new CountDownLatch(1).await(); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new RunBudget.Cancelled(); }
+            return SupervisorDecision.direct(SupervisorDecision.DirectReplyKind.GREETING);
+        };
+        var run = service.start("你好", "conversation", "admission", 7L, "alice", 1);
+        assertTrue(started.await(1, TimeUnit.SECONDS));
+        assertEquals(run.getId(), service.start("你好", "conversation", "admission", 7L, "alice", 1).getId());
+        assertThrows(TooManyRequestsException.class, () -> start("新的任务"));
+        assertThrows(TooManyRequestsException.class, () -> service.start("其他用户", "other", "other", 8L, "bob", 1));
+        assertEquals(1, store.size(), "rejected work must not create queued runs");
+        service.cancel(run.getId(), 7L); awaitIdle();
+        planner = c -> SupervisorDecision.direct(SupervisorDecision.DirectReplyKind.GREETING);
+        await(start("重新开始").getId(), RunStatus.COMPLETED);
+    }
+
+    @Test void cancelInterruptsAnInFlightExpertAndKeepsTheTerminalState() throws Exception {
+        var started = new CountDownLatch(1);
+        var interrupted = new CountDownLatch(1);
+        when(worker.execute(any(), anyString(), anyList(), any())).thenAnswer(inv -> {
+            started.countDown();
+            try { new CountDownLatch(1).await(); }
+            catch (InterruptedException e) { interrupted.countDown(); throw new RunBudget.Cancelled(); }
+            return evidence(inv.getArgument(0), "unused");
+        });
+        planner = c -> SupervisorDecision.delegate("查询", List.of(delegation(AgentRole.ACTIVITY_RESEARCHER, "查活动")));
+        var run = start("查活动");
+        assertTrue(started.await(1, TimeUnit.SECONDS));
+        service.cancel(run.getId(), 7L);
+        assertTrue(interrupted.await(1, TimeUnit.SECONDS)); awaitIdle();
+        assertEquals(RunStatus.CANCELLED, service.getOwnedRun(run.getId(), 7L).getStatus());
+        verify(worker, times(1)).execute(any(), anyString(), anyList(), any());
+    }
+
+    @Test void overallDeadlineStopsLongRunningExpertsBeforeTheirTaskTimeout() {
+        properties.setRunTimeoutSeconds(1); properties.setTaskTimeoutSeconds(10);
+        when(worker.execute(any(), anyString(), anyList(), any())).thenAnswer(inv -> {
+            new CountDownLatch(1).await(); return evidence(inv.getArgument(0), "unused");
+        });
+        planner = c -> SupervisorDecision.delegate("查询", List.of(delegation(AgentRole.ACTIVITY_RESEARCHER, "查活动")));
+        var result = await(start("查活动").getId(), RunStatus.PARTIALLY_COMPLETED);
+        assertTrue(result.getFinalAnswer().contains("截止时间"));
+    }
+
+    @Test void expiredApprovalIsRejectedWithoutCallingTheBusinessService() {
+        var run = AgentRun.builder().id("expired").userId(7L).status(RunStatus.WAITING_APPROVAL)
+                .operation(new OperationDraft(OperationDraft.Action.CREATE, 123L, "ACT-123", "普通票", null, "报名", List.of("old")))
+                .operationExpiresAt(Instant.now().minusSeconds(1)).build();
+        store.put(run.getId(), copy(run));
+        assertThrows(IllegalStateException.class, () -> service.decideApproval(run.getId(), 7L, true));
+        assertEquals(RunStatus.CANCELLED, store.get(run.getId()).getStatus());
+        verifyNoInteractions(ai);
+    }
+
+    @Test void expirySweepClosesPersistedDraftsAfterRestart() {
+        var run = AgentRun.builder().id("expired-after-restart").userId(7L).status(RunStatus.WAITING_APPROVAL)
+                .operationExpiresAt(Instant.now().minusSeconds(1)).build();
+        store.put(run.getId(), copy(run)); service.expireApprovals();
+        assertEquals(RunStatus.CANCELLED, store.get(run.getId()).getStatus()); verifyNoInteractions(ai);
+    }
+
+    @Test void recoveredPendingCommandPastSubmissionDeadlineNeverCallsTheBusinessService() {
+        var task = AgentTaskExecution.builder().taskId("expired-command:transaction").role(AgentRole.TRANSACTION_EXECUTOR)
+                .status(TaskStatus.PENDING).build();
+        var run = AgentRun.builder().id("expired-command").userId(7L).intent("DYNAMIC_SUPERVISOR").status(RunStatus.RUNNING)
+                .executionDeadline(Instant.now().minusSeconds(1)).tasks(new ArrayList<>(List.of(task))).build();
+        store.put(run.getId(), copy(run)); service.recoverInterruptedRuns();
+        assertTrue(await(run.getId(), RunStatus.CANCELLED).getFinalAnswer().contains("未提交业务变更"));
+        verifyNoInteractions(ai, worker);
+    }
+
+    @Test void persistenceFailureBeforeAcceptanceDoesNotLeakAnExecutionSlot() {
+        properties.setMaxConcurrentRuns(1);
+        doThrow(new org.springframework.dao.DataAccessResourceFailureException("offline")).when(repository).save(any());
+        assertThrows(org.springframework.dao.DataAccessResourceFailureException.class, () -> start("查活动"));
+        assertEquals(0, metrics.get("campusclub.agent.executions.active").gauge().value());
+        assertTrue(store.isEmpty()); verifyNoInteractions(worker);
+    }
+
+    @Test void recoveryKeepsTheOriginalDeadlineAndDoesNotRestartExpiredReads() {
+        var task = AgentTaskExecution.builder().taskId("expired-read:task").role(AgentRole.ACTIVITY_RESEARCHER).build();
+        var run = AgentRun.builder().id("expired-read").userId(7L).intent("DYNAMIC_SUPERVISOR").status(RunStatus.RUNNING)
+                .executionDeadline(Instant.now().minusSeconds(1)).tasks(new ArrayList<>(List.of(task))).build();
+        store.put(run.getId(), copy(run)); service.recoverInterruptedRuns();
+        var result = await(run.getId(), RunStatus.PARTIALLY_COMPLETED);
+        assertTrue(result.getFinalAnswer().contains("截止时间")); verifyNoInteractions(worker);
+    }
+
+    @Test void recoveryBacklogAlsoRespectsTheExecutionLimit() throws Exception {
+        properties.setMaxConcurrentRuns(1);
+        var started = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        planner = c -> {
+            if (calls.incrementAndGet() == 1) {
+                started.countDown();
+                try { new CountDownLatch(1).await(); }
+                catch (InterruptedException e) { throw new RunBudget.Cancelled(); }
+            }
+            return SupervisorDecision.direct(SupervisorDecision.DirectReplyKind.GREETING);
+        };
+        for (String id : List.of("backlog-1", "backlog-2")) {
+            var run = AgentRun.builder().id(id).userId(7L).query("你好").intent("DYNAMIC_SUPERVISOR")
+                    .status(RunStatus.QUEUED).build(); store.put(id, copy(run));
+        }
+        service.recoverInterruptedRuns(); assertTrue(started.await(1, TimeUnit.SECONDS));
+        assertEquals(1, calls.get());
+        var running = store.values().stream().filter(r -> r.getStatus() == RunStatus.RUNNING).findFirst().orElseThrow();
+        service.cancel(running.getId(), 7L); awaitIdle(); service.drainRecoveries();
+        String other = running.getId().equals("backlog-1") ? "backlog-2" : "backlog-1";
+        await(other, RunStatus.COMPLETED); assertEquals(2, calls.get());
+    }
+
+    @Test void sameIdempotencyKeyCannotBeReusedInAnotherConversation() {
+        planner = c -> SupervisorDecision.direct(SupervisorDecision.DirectReplyKind.GREETING);
+        var run = service.start("你好", "conversation", "conversation-key", 7L, "alice", 1);
+        assertThrows(IllegalStateException.class, () -> service.start("你好", "different", "conversation-key", 7L, "alice", 1));
+        await(run.getId(), RunStatus.COMPLETED);
+    }
+
+    private SupervisorDecision proposal(SupervisorAgent.Context context) {
+        return new SupervisorDecision(SupervisorDecision.Action.PROPOSE_OPERATION, "确认", List.of(), "请确认报名", List.of(),
+                new OperationDraft(OperationDraft.Action.CREATE, 123L, "ACT-123", "普通票", null, "", refs(context.evidence())));
+    }
+
+    private void awaitIdle() throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (metrics.get("campusclub.agent.executions.active").gauge().value() != 0 && System.nanoTime() < deadline) Thread.sleep(5);
+        assertEquals(0, metrics.get("campusclub.agent.executions.active").gauge().value());
     }
 
     private AgentRun start(String query) { return service.start(query, "conversation", UUID.randomUUID().toString(), 7L, "alice", 1); }

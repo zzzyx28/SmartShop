@@ -105,7 +105,7 @@ public class ActivityController {
             return Result.error(ResultCode.NOT_FOUND, "活动不存在");
         }
 
-        boolean success = activityService.removeById(id);
+        boolean success = activityService.deleteActivity(id);
         if (success) {
             return Result.success("删除活动成功", null);
         }

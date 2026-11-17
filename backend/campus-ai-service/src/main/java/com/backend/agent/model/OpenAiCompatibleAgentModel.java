@@ -22,10 +22,12 @@ public class OpenAiCompatibleAgentModel implements AgentModel {
     private final OpenAiApi api;
     private final String model;
     private final AgentRuntimeProperties properties;
+    private final ModelCallLimiter limiter;
     @org.springframework.beans.factory.annotation.Autowired
     public OpenAiCompatibleAgentModel(AiProviderProperties provider, AgentRuntimeProperties properties,
-                                      Environment env) {
+                                      Environment env, ModelCallLimiter limiter) {
         this.properties = properties;
+        this.limiter = limiter;
         this.model = provider.getChat().getModel();
         String base = env.getProperty("app.agent.base-url", provider.getOpenaiCompatible().getBaseUrl())
                 .replaceAll("/+$", "");
@@ -42,15 +44,18 @@ public class OpenAiCompatibleAgentModel implements AgentModel {
     }
     OpenAiCompatibleAgentModel(OpenAiApi api, String model, AgentRuntimeProperties properties) {
         this.api = api; this.model = model; this.properties = properties;
+        this.limiter = new ModelCallLimiter(properties);
     }
     @Override
     public Reply complete(List<ChatCompletionMessage> messages, List<FunctionTool> tools, RunBudget budget) {
+        budget.checkActive();
         int chars = messages.stream().mapToInt(m -> m.toString().length()).sum()
                 + tools.stream().mapToInt(t -> t.toString().length()).sum();
         if (chars > properties.getMaxContextChars()) throw new RunBudget.Exhausted("任务上下文超过预算，请缩小问题范围");
-        int output = budget.reserve(chars, properties.getMaxOutputTokens());
-        Long actual = null;
-        try {
+        try (var permit = limiter.acquire(budget)) {
+          int output = budget.reserve(chars, properties.getMaxOutputTokens());
+          Long actual = null;
+          try {
             var request = new ChatCompletionRequest(messages, model, null, null, null, null, output,
                     1, null, null, null, null, false, null, 0.2f, null, tools, "required", false, null);
             var response = api.chatCompletionEntity(request).getBody();
@@ -58,12 +63,14 @@ public class OpenAiCompatibleAgentModel implements AgentModel {
                 throw new IllegalStateException("模型未返回决策");
             if (response.usage() != null && response.usage().totalTokens() != null)
                 actual = response.usage().totalTokens().longValue();
+            budget.checkActive();
             var message = response.choices().getFirst().message();
             var calls = message.toolCalls() == null ? List.<Call>of() : message.toolCalls().stream()
                     .map(c -> new Call(c.id(), c.function().name(), c.function().arguments())).toList();
             return new Reply(message.content(), calls);
-        } finally {
+          } finally {
             budget.settle(chars, output, actual);
+          }
         }
     }
 }

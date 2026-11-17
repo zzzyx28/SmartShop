@@ -44,6 +44,15 @@ class SpringAiSupervisorTest {
         when(model.complete(anyList(), anyList(), any())).thenReturn(new AgentModel.Reply(null, List.of(call, call)));
         assertThrows(IllegalArgumentException.class, () -> new SpringAiSupervisor(model, mapper, new AgentRuntimeProperties()).decide(context(1), new RunBudget(64000, 0)));
     }
+    @Test void directRepliesCannotSmuggleModelGeneratedFactsIntoTheAnswer() {
+        mapper.configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+        AgentModel model = mock(AgentModel.class);
+        when(model.complete(anyList(), anyList(), any())).thenReturn(new AgentModel.Reply(null, List.of(new AgentModel.Call("call", "respondDirectly",
+                "{\"kind\":\"GREETING\",\"answer\":\"还有100个名额\"}"))));
+        var decision = new SpringAiSupervisor(model, mapper, new AgentRuntimeProperties()).decide(context(1), new RunBudget(64000, 0));
+        assertEquals(SupervisorDecision.Action.DIRECT_REPLY, decision.action());
+        assertEquals(SupervisorDecision.DirectReplyKind.GREETING.answer(), decision.answer());
+    }
     @Test void staticBaselineMergesAnalyticsIntoActivityExpertWithinThreeAgentLimit() {
         var properties = new AgentRuntimeProperties(); properties.setPlanningMode(AgentRuntimeProperties.PlanningMode.STATIC);
         var model = mock(AgentModel.class);

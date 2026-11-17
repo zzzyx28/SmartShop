@@ -52,8 +52,10 @@ public class SpringAiAgentWorker implements AgentWorker {
             int invalidSubmissions = 0;
             // Extra two rounds permit a schema correction and an evidence submission after the tool budget is spent.
             for (int round = 0; round < properties.getMaxExpertToolCalls() + 3; round++) {
+                context.budget().checkActive();
                 var allowed = calls >= properties.getMaxExpertToolCalls() ? List.of(tools.getLast()) : tools;
                 var reply = model.complete(messages, allowed, context.budget());
+                context.budget().checkActive();
                 if (reply.calls().size() != 1) throw new IllegalArgumentException("专家每轮必须调用一个工具");
                 messages.add(AgentProtocol.assistant(reply));
                 var call = reply.calls().getFirst();
@@ -74,8 +76,10 @@ public class SpringAiAgentWorker implements AgentWorker {
                 if (callback == null) throw new IllegalArgumentException("专家调用了未授权工具");
                 var input = mapper.readTree(call.arguments());
                 com.fasterxml.jackson.databind.JsonNode result;
+                context.budget().checkActive();
                 try { result = AgentProtocol.toolResult(mapper, callback.call(call.arguments())); }
                 catch (Exception e) { result = mapper.valueToTree(Map.of("success", false, "message", "工具执行失败")); }
+                context.budget().checkActive();
                 var observation = new ExpertResult.Observation("source:" + context.runId() + ":" + UUID.randomUUID(),
                         call.name(), input, result.path("success").asBoolean(false), result.get("data"), result.path("message").asText(""));
                 observations.add(observation);

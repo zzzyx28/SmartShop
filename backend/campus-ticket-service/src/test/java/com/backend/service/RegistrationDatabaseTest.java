@@ -1,6 +1,8 @@
 package com.backend.service;
 import com.backend.client.UserClient;
 import com.backend.contract.UserDto;
+import com.backend.entity.Activity;
+import com.backend.entity.TicketTier;
 import com.backend.messaging.OutboxStore;
 import com.backend.service.impl.*;
 import com.backend.util.*;
@@ -35,11 +37,11 @@ class RegistrationDatabaseTest {
  @Container static final MySQLContainer<?> MYSQL=new MySQLContainer<>("mysql:8.0.46");
  @DynamicPropertySource static void db(DynamicPropertyRegistry p){p.add("spring.datasource.url",MYSQL::getJdbcUrl);p.add("spring.datasource.username",MYSQL::getUsername);p.add("spring.datasource.password",MYSQL::getPassword);}
  @SpringBootConfiguration @EnableAutoConfiguration @MapperScan("com.backend.dao.mapper")
- @Import({RegistrationServiceImpl.class,ActivityServiceImpl.class,RegistrationCommandService.class,OutboxStore.class}) static class Config{}
- @Autowired RegistrationCommandService commands;@Autowired JdbcTemplate jdbc;@Autowired PlatformTransactionManager manager;
+ @Import({RegistrationServiceImpl.class,ActivityServiceImpl.class,RegistrationCommandService.class,WaitlistService.class,OutboxStore.class}) static class Config{}
+ @Autowired RegistrationCommandService commands; @Autowired WaitlistService waitlist;@Autowired ActivityService activities;@Autowired JdbcTemplate jdbc;@Autowired PlatformTransactionManager manager;
  @MockitoBean UserClient users;
  @BeforeEach void setup(){
-  for(String table:List.of("registration_operation","outbox_event","registration","ticket_tier","activity"))jdbc.update("DELETE FROM "+table);
+  for(String table:List.of("registration_operation","outbox_event","waitlist","registration","ticket_tier","activity"))jdbc.update("DELETE FROM "+table);
   jdbc.update("INSERT INTO activity(id,activity_code,title,club_name,activity_type,venue,registration_start,event_start,status) VALUES(10,'TEST','Concurrency','Club','Lecture','Hall',NOW(),DATE_ADD(NOW(),INTERVAL 1 DAY),1)");
   jdbc.update("INSERT INTO ticket_tier(id,activity_id,ticket_code,tier_name,price,capacity,is_default) VALUES(100,10,'TICKET','Standard',0,10,1)");
   when(users.getById(anyLong())).thenAnswer(call->{UserDto u=new UserDto();u.setId(call.getArgument(0));return u;});
@@ -84,4 +86,98 @@ class RegistrationDatabaseTest {
   assertEquals(0,count("registration"));assertEquals(0,count("registration_operation"));assertEquals(0,count("outbox_event"));assertEquals(10,capacity());
  }
  @Test void operationsCannotBeReadByAnotherUser(){commands.create(1L,10L,null,"private");identity(2);assertNull(commands.find("private"));}
+ @Test void cancellationPromotesQueueInOrder() {
+  jdbc.update("UPDATE ticket_tier SET capacity=1 WHERE id=100");
+  long registration=commands.create(1L,10L,null,"first").registration().getId();
+  identity(2);waitlist.join(10L,100L);identity(3);waitlist.join(10L,100L);
+  identity(1);commands.cancel(registration,"cancel-first");
+  assertEquals(0,capacity());
+  assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM registration WHERE user_id=2 AND status=1",Integer.class));
+  assertEquals("PROMOTED",jdbc.queryForObject("SELECT status FROM waitlist WHERE user_id=2",String.class));
+  assertEquals("WAITING",jdbc.queryForObject("SELECT status FROM waitlist WHERE user_id=3",String.class));
+ }
+ @Test void parallelCancellationPromotesOnlyOnce() throws Exception {
+  jdbc.update("UPDATE ticket_tier SET capacity=1 WHERE id=100");
+  long registration=commands.create(1L,10L,null,"first").registration().getId();
+  identity(2);waitlist.join(10L,100L);identity(3);waitlist.join(10L,100L);
+  parallel(20,i->{identity(1);try{commands.cancel(registration,"cancel-race-"+i);}catch(RuntimeException ignored){}});
+  assertEquals(0,capacity());
+  assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM registration WHERE status=1",Integer.class));
+  assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM waitlist WHERE status='PROMOTED'",Integer.class));
+ }
+ @Test void userCannotHoldRegistrationAndWaitlistAcrossTiers() {
+  jdbc.update("INSERT INTO ticket_tier(id,activity_id,ticket_code,tier_name,price,capacity,is_default) VALUES(101,10,'OTHER','Other',0,0,0)");
+  commands.create(1L,10L,null,"first");
+  assertThrows(IllegalStateException.class,()->waitlist.join(10L,101L));
+ }
+ @Test void duplicateJoinSameTierIsIdempotent() {
+  jdbc.update("UPDATE ticket_tier SET capacity=0 WHERE id=100");
+  identity(2);
+  var first=waitlist.join(10L,100L);var second=waitlist.join(10L,100L);
+  assertEquals(first.id(),second.id());
+  assertEquals("WAITING",second.status());
+  assertEquals(1,second.position());
+  assertEquals(1,count("waitlist"));
+ }
+ @Test void leaveIsIdempotent() {
+  jdbc.update("UPDATE ticket_tier SET capacity=0 WHERE id=100");
+  identity(2);
+  var joined=waitlist.join(10L,100L);
+  waitlist.leave(joined.id());waitlist.leave(joined.id());
+  assertEquals("CANCELLED",jdbc.queryForObject("SELECT status FROM waitlist WHERE id=?",String.class,joined.id()));
+ }
+ @Test void joinRejectsWhenSeatAvailableWithoutQueue() {
+  jdbc.update("UPDATE ticket_tier SET capacity=1 WHERE id=100");
+  identity(2);
+  assertThrows(IllegalStateException.class,()->waitlist.join(10L,100L));
+ }
+ @Test void closingActivityStopsPromotionAndReconcileResumes() {
+  jdbc.update("UPDATE ticket_tier SET capacity=1 WHERE id=100");
+  long registration=commands.create(1L,10L,null,"first").registration().getId();
+  identity(2);waitlist.join(10L,100L);
+  Activity close=new Activity();close.setId(10L);close.setStatus(0);
+  assertTrue(activities.updateWithTiers(close));
+  identity(1);commands.cancel(registration,"cancel-after-close");
+  assertEquals(1,capacity());
+  assertEquals("WAITING",jdbc.queryForObject("SELECT status FROM waitlist WHERE user_id=2",String.class));
+  Activity reopen=new Activity();reopen.setId(10L);reopen.setStatus(1);
+  assertTrue(activities.updateWithTiers(reopen));
+  waitlist.reconcile();
+  assertEquals(0,capacity());
+  assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM registration WHERE user_id=2 AND status=1",Integer.class));
+  assertEquals("PROMOTED",jdbc.queryForObject("SELECT status FROM waitlist WHERE user_id=2",String.class));
+ }
+ @Test void activityWithWaitlistCannotChangeTierButCanClose() {
+  jdbc.update("UPDATE ticket_tier SET capacity=0 WHERE id=100");
+  identity(2);waitlist.join(10L,100L);
+  Activity change=new Activity();change.setId(10L);change.setStatus(1);
+  TicketTier tier=new TicketTier();tier.setId(100L);tier.setCapacity(5);change.setTierList(List.of(tier));
+  assertThrows(IllegalStateException.class,()->activities.updateWithTiers(change));
+  Activity close=new Activity();close.setId(10L);close.setStatus(0);
+  assertTrue(activities.updateWithTiers(close));
+ }
+ @Test void deleteActivityBlockedByWaitlist() {
+  jdbc.update("UPDATE ticket_tier SET capacity=0 WHERE id=100");
+  identity(2);waitlist.join(10L,100L);
+  assertThrows(IllegalStateException.class,()->activities.deleteActivity(10L));
+ }
+ @Test void positionReflectsQueueOrder() {
+  jdbc.update("UPDATE ticket_tier SET capacity=0 WHERE id=100");
+  identity(2);waitlist.join(10L,100L);
+  identity(3);waitlist.join(10L,100L);
+  var rows=waitlist.mine();
+  assertEquals(1,rows.size());
+  assertEquals(2,((Number)rows.getFirst().get("position")).intValue());
+ }
+ @Test void joinRetryAfterImmediatePromotionIsIdempotent() {
+  jdbc.update("UPDATE ticket_tier SET capacity=1 WHERE id=100");
+  long registration=commands.create(1L,10L,null,"first").registration().getId();
+  identity(2);waitlist.join(10L,100L);
+  identity(1);commands.cancel(registration,"cancel-first");
+  identity(2);
+  var retry=waitlist.join(10L,100L);
+  assertEquals("PROMOTED",retry.status());
+  assertEquals(0,capacity());
+  assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM registration WHERE user_id=2 AND status=1",Integer.class));
+ }
 }

@@ -2,7 +2,7 @@
 import { ref, reactive, computed, onMounted } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
-import { userApi, registrationApi, conversationApi } from '@/api';
+import { userApi, registrationApi, conversationApi, activityApi } from '@/api';
 import { getCurrentUser, isLoggedIn, logout } from '@/utils/auth';
 import { getMemberLevelName } from '@/utils/jwt';
 
@@ -110,6 +110,27 @@ const passwordRules = {
 
 // 报名数据
 const registrations = ref([]);
+const waitlist = ref([]);
+const activities = ref([]);
+const selectedActivity = ref(null);
+const selectedTier = ref(null);
+const availableTiers = computed(() => activities.value.find(a => a.id === selectedActivity.value)?.tierList || []);
+async function refreshWaitlist() {
+  try {
+    const [w, a] = await Promise.all([registrationApi.listMyWaitlist(), activityApi.listActivities()]);
+    if (w.code !== 200 || a.code !== 200) throw new Error(w.msg || a.msg || '加载失败');
+    waitlist.value = w.data || []; activities.value = (a.data || []).filter(item => item.status === 1);
+  } catch (e) { ElMessage.error(e.message || '加载候补失败'); }
+}
+async function joinQueue() {
+  if (!selectedActivity.value || !selectedTier.value) return ElMessage.warning('请选择活动和票档');
+  try { const r = await registrationApi.joinWaitlist(selectedActivity.value, selectedTier.value); if (r.code !== 200) throw new Error(r.msg || '加入失败'); ElMessage.success(r.msg || '已加入候补'); await refreshWaitlist(); }
+  catch (e) { ElMessage.error(e.message || '加入候补失败'); }
+}
+async function leaveQueue(id) {
+  try { const r = await registrationApi.cancelWaitlist(id); if (r.code !== 200) throw new Error(r.msg || '退出失败'); ElMessage.success(r.msg || '已退出候补'); await refreshWaitlist(); }
+  catch (e) { ElMessage.error(e.message || '退出候补失败'); }
+}
 const conversations = ref([]);
 const detailDialogVisible = ref(false);
 const detailLoading = ref(false);
@@ -478,6 +499,7 @@ const getStatusType = (status) => {
 // 组件挂载时获取用户数据
 onMounted(() => {
   getUserData();
+  refreshWaitlist();
 });
 </script>
 
@@ -651,6 +673,25 @@ onMounted(() => {
             </div>
           </el-tab-pane>
           
+          <el-tab-pane label="我的候补" name="waitlist" v-if="isNormalUser">
+            <p>活动满员后可加入候补；名额释放时按入队顺序自动递补。排位为查询时近似值，并发期间可能变化。</p>
+            <el-select v-model="selectedActivity" placeholder="选择活动" @change="selectedTier = null">
+              <el-option v-for="a in activities" :key="a.id" :label="a.title" :value="a.id" />
+            </el-select>
+            <el-select v-model="selectedTier" placeholder="选择票档">
+              <el-option v-for="t in availableTiers" :key="t.id" :label="`${t.tierName}（剩余 ${t.capacity}）`" :value="t.id" />
+            </el-select>
+            <el-button type="primary" @click="joinQueue">加入候补</el-button>
+            <el-button @click="refreshWaitlist">刷新</el-button>
+            <el-table :data="waitlist">
+              <el-table-column prop="title" label="活动" />
+              <el-table-column prop="tier_name" label="票档" />
+              <el-table-column label="状态"><template #default="scope">{{ { WAITING: '候补中', PROMOTED: '已递补', CANCELLED: '已退出', INVALID: '已失效' }[scope.row.status] }}</template></el-table-column>
+              <el-table-column label="排位"><template #default="scope"><span v-if="scope.row.status === 'WAITING' && scope.row.position">第 {{ scope.row.position }} 位</span><span v-else>—</span></template></el-table-column>
+              <el-table-column label="操作"><template #default="scope"><el-button v-if="scope.row.status === 'WAITING'" @click="leaveQueue(scope.row.id)">退出候补</el-button></template></el-table-column>
+            </el-table>
+          </el-tab-pane>
+
           <!-- 历史会话标签页 - 只有普通用户才有 -->
           <el-tab-pane label="历史会话" name="conversations" v-if="isNormalUser">
             <div class="conversations-container">

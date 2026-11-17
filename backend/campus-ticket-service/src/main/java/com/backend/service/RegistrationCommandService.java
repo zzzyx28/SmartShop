@@ -14,7 +14,7 @@ public class RegistrationCommandService {
  @org.springframework.beans.factory.annotation.Autowired private org.springframework.core.env.Environment environment;
  private final RegistrationService registrations;private final UserClient users;private final JdbcTemplate jdbc;private final TransactionTemplate tx;private final ObjectMapper json;
  public RegistrationCommandService(RegistrationService registrations,UserClient users,JdbcTemplate jdbc,PlatformTransactionManager manager,ObjectMapper json){
-  this.registrations=registrations;this.users=users;this.jdbc=jdbc;this.tx=new TransactionTemplate(manager);this.json=json;
+  this.registrations=registrations;this.users=users;this.jdbc=jdbc;this.tx=new TransactionTemplate(manager);this.tx.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);this.json=json;
  }
  public OperationReceipt create(Long userId,Long activityId,String tierName,String key) {
   AuthContext.ensureSelfOrAdmin(userId);

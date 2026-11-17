@@ -90,6 +90,8 @@ public class AgentRun {
     private long tokensUsed;
     private String validationFeedback;
     private OperationDraft operation;
+    private Instant executionDeadline;
+    private Instant operationExpiresAt;
     @Builder.Default
     private List<ConversationTurn> history = new ArrayList<>();
     @Builder.Default

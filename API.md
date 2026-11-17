@@ -12,8 +12,8 @@
 | GET | `/activity/search` | 搜索；参数：`activityType`, `venue`, `startTime`, `endTime` |
 | GET | `/activity/club/{clubName}` | 按社团名列表 |
 | POST | `/activity` | 新增活动（含 `tierList`） |
-| PUT | `/activity/{id}` | 更新活动 |
-| DELETE | `/activity/{id}` | 删除活动 |
+| PUT | `/activity/{id}` | 更新活动；存在候补时只允许改活动字段和状态，禁止改票档或名额 |
+| DELETE | `/activity/{id}` | 删除活动；存在报名或候补时拒绝 |
 
 ### Activity 字段
 
@@ -42,6 +42,16 @@
 `registrationId`, `ticketCode`, `tierName`, `ticketCount`, `unitPrice`, `totalPrice`, `status`, `activityTitle`, `clubName`, `activityType`, `venue`, `registrationStart`, `eventStart`, `eventEnd`, 及用户信息
 
 状态：`1` 已报名，`2` 已取消，`3` 已参加
+
+## 候补 Waitlist
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/waitlist` | 加入候补；body: `{ activityId, tierId }`；返回 `id`、`status`、`registrationId`、`position` |
+| GET | `/waitlist/mine` | 当前用户的候补列表，含近似排位 `position` |
+| PUT | `/waitlist/{id}/cancel` | 退出候补；只能操作本人记录 |
+
+状态：`WAITING` 候补中，`PROMOTED` 已递补，`CANCELLED` 已退出，`INVALID` 已失效。名额释放后按票档内入队顺序自动递补；活动关闭时不递补，重开后由补偿任务继续。同一票档重复入队、重复退出按幂等处理；当前未接入 `Idempotency-Key` 回执。排位是查询时的近似值。
 
 ## 仪表盘
 
@@ -78,9 +88,11 @@ Content-Type: application/json
 
 关键运行状态：`QUEUED` → `RUNNING`，随后可进入 `WAITING_USER`（当前 run 结束，下一轮沿用会话）、`WAITING_APPROVAL`（具体操作草案），或 `COMPLETED` / `PARTIALLY_COMPLETED` / `FAILED` / `CANCELLED`。
 
-运行新增 `planningMode`、`phase`、`supervisorRound`、`modelCalls`、`tokensUsed`、`operation`、`history`、`contextTasks`。任务新增 `round` 和结构化 `result`（事实、来源、缺失项）。`operation` 参数由服务端依据真实查询结果校验并冻结，批准接口只执行该草案。进入 `EXECUTING` 后取消接口返回冲突，不承诺回滚在途业务命令。
+运行包含 `planningMode`、`phase`、`supervisorRound`、`modelCalls`、`tokensUsed`、`operation`、`history`、`contextTasks`，以及读取/命令提交的 `executionDeadline`、草案有效期 `operationExpiresAt`。`operation` 参数由服务端校验并冻结，批准接口只执行该草案。默认草案 300 秒过期；过期确认返回 409，并将草案取消。进入 `EXECUTING` 后取消接口返回冲突，不承诺回滚在途业务命令。
 
-`Idempotency-Key` 重复且问题不同时返回冲突。创建运行时校验已存在会话的归属；近期上下文按用户和会话组合读取。
+`Idempotency-Key` 重复且问题或显式会话不同时返回 409。实例/用户执行并发已满时，创建或批准返回 429，含 `Retry-After: 2`；新运行拒绝前不落库，批准被拒绝时保留待确认状态。幂等读取不占新名额。默认读取/规划阶段 120 秒截止，重启不续期；取消向在途专家传播，但不保证供应商停止计费。
+
+事实型 `finish` 要求非空成功来源；无证据的结束答复由服务端固定模板产生。这不等同于逐句语义校验。运行时仍限定一个 AI 实例，恢复粒度为专家任务，SSE 历史保留有数量上限，客户端应以运行快照校准。
 
 关键事件：`RUN_CREATED`、`PLAN_STARTED`、`SUPERVISOR_THINKING`、`TASKS_DELEGATED`、`TASK_STARTED`、`TASK_COMPLETED`、`TASK_FAILED`、`DECISION_REJECTED`、`RUN_NEEDS_INPUT`、`APPROVAL_REQUIRED`、`APPROVAL_GRANTED`、`RUN_COMPLETED`。
 
@@ -90,7 +102,7 @@ Content-Type: application/json
 |------|------|------|
 | GET | `/ai/generateStreamAsString` | SSE 流式对话；参数：`message`, `conversationId`, `userId` |
 
-新前端默认使用 `/agent-runs`。该接口保留用于兼容旧客户端和对照实验。
+新前端默认使用 `/agent-runs`。该接口保留用于兼容旧客户端，其上下文、工具执行与预算不同，不能直接作为新运行时的公平单 Agent 对照基线。
 
 ## 认证 / 用户 / 会话 / 知识库
 

@@ -24,6 +24,8 @@ public class AgentRuntimeInfoContributor implements InfoContributor {
     public void contribute(Info.Builder builder) {
         builder.withDetail("agentRuntime", Map.of(
                 "framework", "Spring AI native tool protocol + FunctionCallback + VectorStore",
+                "deploymentBoundary", Map.of("supportedAiInstances", 1, "recoveryGranularity", "expert task replay",
+                        "distributedTaskLeases", false, "providerBillingCap", false),
                 "provider", Map.of(
                         "name", aiProviderProperties.getProvider(),
                         "chatModel", aiProviderProperties.getChat().getModel(),
@@ -53,6 +55,11 @@ public class AgentRuntimeInfoContributor implements InfoContributor {
                         "humanInTheLoop", "mandatory for registration writes",
                         "resilience", Map.of(
                                 "taskTimeoutSeconds", properties.getTaskTimeoutSeconds(),
+                                "runTimeoutSeconds", properties.getRunTimeoutSeconds(),
+                                "approvalTtlSeconds", properties.getApprovalTtlSeconds(),
+                                "maxConcurrentRuns", properties.getMaxConcurrentRuns(),
+                                "maxConcurrentRunsPerUser", properties.getMaxConcurrentRunsPerUser(),
+                                "maxConcurrentModelCalls", properties.getMaxConcurrentModelCalls(),
                                 "maxAttempts", properties.getMaxAttempts(),
                                 "circuitBreakerThreshold", properties.getCircuitBreakerThreshold()),
                         "observability", "MongoDB audit events + SSE timeline + Micrometer metrics")));

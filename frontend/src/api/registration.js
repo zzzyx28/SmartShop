@@ -40,3 +40,7 @@ export function listAllRegistrations() {
 export function getRegistrationOperation(key) {
   return get(`${API_PREFIX}/registration/operations/${encodeURIComponent(key)}`);
 }
+
+export const listMyWaitlist = () => get(`${API_PREFIX}/waitlist/mine`);
+export const joinWaitlist = (activityId, tierId) => post(`${API_PREFIX}/waitlist`, { activityId, tierId });
+export const cancelWaitlist = (id) => put(`${API_PREFIX}/waitlist/${id}/cancel`);

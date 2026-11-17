@@ -17,6 +17,12 @@
 
 本地默认使用明确标记的模型替身和邮件替身。配置真实模型时设置 `AI_PROFILES=demo`、供应商开关和 API Key；真实邮件还需设置阿里云邮件变量并将 `MAIL_STUB=false`。
 
+部署范围固定为 User / Ticket 可多实例，AI 只运行一个实例；`cloud-scale.sh` 只扩容前两者。完整范围与面试口径见 [项目范围](PROJECT_SCOPE_AND_INTERVIEW.md)。单机 Compose 不构成多机高可用证明。
+
+AI 可通过 `.env` 调整 `AGENT_MAX_CONCURRENT_RUNS`（默认 16）、`AGENT_MAX_CONCURRENT_RUNS_PER_USER`（2）、`AGENT_MAX_CONCURRENT_MODEL_CALLS`（8）、`AGENT_MODEL_ADMISSION_WAIT_MILLIS`（1000）、`AGENT_RUN_TIMEOUT_SECONDS`（120）和 `AGENT_APPROVAL_TTL_SECONDS`（300），重新创建 AI 容器生效。参数用于本地实验，需按真实供应商配额与实测延迟重新选择。无执行名额时创建/确认返回 429；不为新请求建立无界排队。
+
+候补递补可通过 `WAITLIST_MAX_PROMOTIONS`（默认 100）、`WAITLIST_RECONCILE_MS`（2000）、`WAITLIST_RECONCILE_BATCH`（100）和 `WAITLIST_RECONCILE_ENABLED`（true）调整。单次取消事务只处理有限个递补，剩余由定时补偿继续；关闭补偿后只能在下次取消或入队时触发递补。
+
 ## 验证和扩容
 
 ```bash

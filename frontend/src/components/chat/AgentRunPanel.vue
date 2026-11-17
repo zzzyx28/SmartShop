@@ -39,6 +39,9 @@ const progress = computed(() => visibleTasks.value.length
   : 0);
 const recentEvents = computed(() => props.events.slice(-8).reverse());
 const runStatus = computed(() => statusMeta[props.run?.status] || [props.run?.status || '—', 'muted']);
+const approvalExpiry = computed(() => props.run?.operationExpiresAt
+  ? new Date(props.run.operationExpiresAt).toLocaleString('zh-CN', { hour12: false })
+  : null);
 
 const taskState = (status) => ({
   PENDING: '等待', RUNNING: '执行中', COMPLETED: '完成', FAILED: '失败', TIMED_OUT: '超时', SKIPPED: '跳过'
@@ -87,6 +90,7 @@ const taskState = (status) => ({
       <span class="eyebrow">HUMAN IN THE LOOP</span>
       <strong>写操作需要你的批准</strong>
       <p>{{ run.operation?.displayLabel || run.approvalReason }}</p>
+      <p v-if="approvalExpiry">请在 {{ approvalExpiry }} 前确认；过期后需要重新查询。</p>
       <div class="approval-actions">
         <el-button size="small" @click="emit('reject')" :disabled="actionLoading">拒绝</el-button>
         <el-button size="small" type="primary" @click="emit('approve')" :loading="actionLoading">批准执行</el-button>

@@ -18,6 +18,25 @@ public class AgentRuntimeProperties {
     private int maxRunTokens = 64000;
     private int maxOutputTokens = 1600;
     private int maxContextChars = 24000;
+    private int maxConcurrentRuns = 16;
+    private int maxConcurrentRunsPerUser = 2;
+    private int maxConcurrentModelCalls = 8;
+    private int modelAdmissionWaitMillis = 1000;
+    private int runTimeoutSeconds = 120;
+    private int approvalTtlSeconds = 300;
+
+    public int getMaxConcurrentRuns() { return maxConcurrentRuns; }
+    public void setMaxConcurrentRuns(int value) { maxConcurrentRuns = Math.max(1, value); }
+    public int getMaxConcurrentRunsPerUser() { return maxConcurrentRunsPerUser; }
+    public void setMaxConcurrentRunsPerUser(int value) { maxConcurrentRunsPerUser = Math.max(1, value); }
+    public int getMaxConcurrentModelCalls() { return maxConcurrentModelCalls; }
+    public void setMaxConcurrentModelCalls(int value) { maxConcurrentModelCalls = Math.max(1, value); }
+    public int getModelAdmissionWaitMillis() { return modelAdmissionWaitMillis; }
+    public void setModelAdmissionWaitMillis(int value) { modelAdmissionWaitMillis = Math.max(0, value); }
+    public int getRunTimeoutSeconds() { return runTimeoutSeconds; }
+    public void setRunTimeoutSeconds(int value) { runTimeoutSeconds = Math.max(1, value); }
+    public int getApprovalTtlSeconds() { return approvalTtlSeconds; }
+    public void setApprovalTtlSeconds(int value) { approvalTtlSeconds = Math.max(1, value); }
 
     public int getMaxSupervisorRounds() { return maxSupervisorRounds; }
     public void setMaxSupervisorRounds(int value) { maxSupervisorRounds = Math.max(1, Math.min(16, value)); }

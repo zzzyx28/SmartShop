@@ -20,6 +20,8 @@ public interface ActivityService extends IService<Activity> {
 
     boolean updateWithTiers(Activity activity);
 
+    boolean deleteActivity(Long id);
+
     List<Activity> searchActivities(String activityType, String venue,
             LocalDateTime startTime, LocalDateTime endTime);
 

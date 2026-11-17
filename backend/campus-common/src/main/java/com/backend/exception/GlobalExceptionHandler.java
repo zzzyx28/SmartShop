@@ -13,6 +13,12 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
+    @ExceptionHandler(TooManyRequestsException.class)
+    public ResponseEntity<Result> capacity(TooManyRequestsException ex) {
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).header("Retry-After", "2")
+                .body(Result.error(ResultCode.TOO_MANY_REQUESTS, ex.getMessage()));
+    }
+
     @Value("${spring.profiles.active:}")
     private String activeProfile;
 
