@@ -4,6 +4,8 @@ import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
+import com.backend.contract.ActivityPhase;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
@@ -48,4 +50,9 @@ public class Activity {
 
     @TableField(exist = false)
     private List<TicketTier> tierList;
+
+    @JsonProperty(access = JsonProperty.Access.READ_ONLY)
+    public ActivityPhase getPhase() {
+        return ActivityPhase.at(status, registrationStart, eventStart, eventEnd, ActivityPhase.campusNow());
+    }
 }

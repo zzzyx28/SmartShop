@@ -6,10 +6,13 @@ import java.util.List;
 import com.backend.agent.orchestration.RunBudget;
 import com.backend.config.AiProviderProperties;
 import com.backend.config.AgentRuntimeProperties;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.ai.openai.api.OpenAiApi;
 import org.springframework.ai.openai.api.OpenAiApi.*;
 import org.springframework.context.annotation.Profile;
 import org.springframework.core.env.Environment;
+import org.springframework.http.client.ClientHttpRequestInterceptor;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
@@ -25,7 +28,7 @@ public class OpenAiCompatibleAgentModel implements AgentModel {
     private final ModelCallLimiter limiter;
     @org.springframework.beans.factory.annotation.Autowired
     public OpenAiCompatibleAgentModel(AiProviderProperties provider, AgentRuntimeProperties properties,
-                                      Environment env, ModelCallLimiter limiter) {
+                                      Environment env, ModelCallLimiter limiter, ObjectMapper json) {
         this.properties = properties;
         this.limiter = limiter;
         this.model = provider.getChat().getModel();
@@ -39,8 +42,23 @@ public class OpenAiCompatibleAgentModel implements AgentModel {
         var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
         var factory = new JdkClientHttpRequestFactory(http);
         factory.setReadTimeout(Duration.ofSeconds(properties.getTaskTimeoutSeconds()));
+        var restClient = RestClient.builder().requestFactory(factory);
+        if ("deepseek".equalsIgnoreCase(provider.getProvider())) {
+            restClient.requestInterceptor(deepSeekToolMode(json));
+        }
         this.api = new OpenAiApi(base, key, path, "/v1/embeddings",
-                RestClient.builder().requestFactory(factory), WebClient.builder(), new DefaultResponseErrorHandler());
+                restClient, WebClient.builder(), new DefaultResponseErrorHandler());
+    }
+
+    static ClientHttpRequestInterceptor deepSeekToolMode(ObjectMapper json) {
+        return (request, body, execution) -> {
+            // This Spring AI version does not round-trip DeepSeek's reasoning_content in tool messages.
+            var payload = (ObjectNode) json.readTree(body);
+            payload.putObject("thinking").put("type", "disabled");
+            byte[] updatedBody = json.writeValueAsBytes(payload);
+            request.getHeaders().setContentLength(updatedBody.length);
+            return execution.execute(request, updatedBody);
+        };
     }
     OpenAiCompatibleAgentModel(OpenAiApi api, String model, AgentRuntimeProperties properties) {
         this.api = api; this.model = model; this.properties = properties;

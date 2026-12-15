@@ -17,7 +17,9 @@
 
 ### Activity 字段
 
-`activityCode`, `title`, `clubName`, `activityType`, `description`, `venue`, `registrationStart`, `eventStart`, `eventEnd`, `posterUrl`, `status`, `tierList[]`
+`activityCode`, `title`, `clubName`, `activityType`, `description`, `venue`, `registrationStart`, `eventStart`, `eventEnd`, `posterUrl`, `status`, `phase`, `tierList[]`
+
+`status` 是管理员的报名开关，`1` 按时间开放，`0` 手动关闭。`phase` 是服务端按 `Asia/Shanghai` 与时间窗口计算的当前状态。`SCHEDULED` 未开始报名、`OPEN` 正在报名、`CLOSED` 手动关闭、`IN_PROGRESS` 进行中、`STARTED` 已开始且无结束时间、`ENDED` 已结束。满员按票档余量判断。只有 `OPEN` 阶段可以新报名、入候补和自动递补。
 
 ### TicketTier 字段
 
@@ -51,7 +53,7 @@
 | GET | `/waitlist/mine` | 当前用户的候补列表，含近似排位 `position` |
 | PUT | `/waitlist/{id}/cancel` | 退出候补；只能操作本人记录 |
 
-状态：`WAITING` 候补中，`PROMOTED` 已递补，`CANCELLED` 已退出，`INVALID` 已失效。名额释放后按票档内入队顺序自动递补；活动关闭时不递补，重开后由补偿任务继续。同一票档重复入队、重复退出按幂等处理；当前未接入 `Idempotency-Key` 回执。排位是查询时的近似值。
+`WAITING` 表示候补中，`PROMOTED` 表示已递补，`CANCELLED` 表示已退出，`INVALID` 表示已失效。名额释放后，后台按票档内入队顺序自动递补，结果可通过候补列表查询。活动关闭时暂停递补，重开后继续。同一票档重复入队和重复退出按幂等处理。排位是查询时的近似值。
 
 ## 仪表盘
 

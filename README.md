@@ -26,7 +26,7 @@ AI：会话 + 知识库 + 多 Agent（单实例）
 ./scripts/cloud-up.sh
 ```
 
-启动后访问前端 `http://localhost:8088`。默认模型与邮件均为明确标记的本地替身，无需外部密钥；真实供应商配置、监控、双实例和故障演示见 [部署说明](docs/DEPLOYMENT.md)。
+启动后可直接打开[项目导览](http://localhost:8088/showcase)，或从[登录页](http://localhost:8088/login)选择学生、社团助手或管理员。默认模型与邮件使用本地替身，真实供应商配置、监控、双实例和故障演示见[部署说明](docs/DEPLOYMENT.md)。
 
 核心验证：
 
@@ -38,7 +38,7 @@ docker compose -f docker-compose.yml -f deploy/compose-test.yml up -d
 python3 scripts/smoke_cloud.py
 ```
 
-演示账号见 [data/README.md](data/README.md)。三个新数据库独立初始化，原 `campusclub` 数据库保持不变。
+三种角色的账号和活动场景见[演示数据](data/README.md)。本版检查结果见 [2026-12-15 验证记录](docs/VALIDATION_2026-12-15.md)。
 
 ## 核心能力
 
@@ -56,10 +56,10 @@ python3 scripts/smoke_cloud.py
 实现细节、配置、测试边界与面试主线见 [多 Agent 架构说明](docs/MULTI_AGENT_ARCHITECTURE.md)。AI 运行时仍限定单实例；真实模型效果需要独立评测。
 
 ### 用户端
-- 与 AI 社团助手对话：查活动、报名、取消、政策问答
-- 转人工社团助手
-- 个人中心查看报名、候补队列与历史会话
-- 满员活动加入候补；名额释放后按入队顺序自动递补，支持退出候补
+
+- 在活动广场查看报名时间、活动状态和各票档余量，直接报名或加入候补
+- 在 AI 助手中查询活动与政策，查看工具轨迹，确认报名或取消草案，也可转人工
+- 在个人中心查看报名、候补和历史会话，名额释放后按入队顺序自动递补
 
 ### 社团助手端
 - 会话列表与回复
@@ -70,12 +70,13 @@ python3 scripts/smoke_cloud.py
 - 知识库、提示词、账号、日志
 - 仪表盘：今日活动/报名趋势
 
-## AI 工具（11 个）
+## AI 工具（12 个）
 
 | 分类 | 工具 | 说明 |
 |------|------|------|
 | 活动 | `listUpcomingActivities` | 即将开放报名/开始的活动 |
 | 活动 | `searchActivities` | 按类型、地点、日期搜索 |
+| 活动 | `searchActivityHistory` | 按活动开始日期查近一年、近一个月、今年或指定区间，返回总数和分页摘要 |
 | 活动 | `getActivityByTicketCode` | 按票种编码查活动 |
 | 活动 | `getActivitiesByClub` | 按主办社团筛选 |
 | 报名 | `getRegistrationDetail` | 报名详情 |
@@ -103,6 +104,7 @@ python3 scripts/smoke_cloud.py
 2. 「推荐两个活动」→「第二个，帮我报名」→ 继承候选、生成具体草案、用户确认后执行。
 3. 「帮我报名」→ 先澄清目标，不创建空泛的批准请求。
 4. 「你好，你能做什么？」→ Supervisor 直接回答，无固定专家或 Reviewer。
+5. 「查询近一年的活动」→ 活动专家按校园时区查询活动开始日期，返回总数与分页结果。
 
 默认 `stub` profile 是明确标记的接口替身，不用于衡量真实动态规划能力。真实工具模型配置见 [供应商说明](docs/AI_PROVIDER_CONFIG.md)。现有三个评测模式比较规划策略，尚未完成相同条件下单 Agent 与多 Agent 的效果对照。
 

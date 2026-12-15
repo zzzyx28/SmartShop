@@ -15,17 +15,18 @@ public final class CampusClubAgentPrompts {
             2. searchActivities — 按活动类型、地点、日期（yyyy-MM-dd）搜索活动列表。
             3. getActivityByTicketCode — 按票种编码查询活动。
             4. getActivitiesByClub — 按主办社团名称筛选活动列表。
+            5. searchActivityHistory — 查询近一年、近一个月、今年或指定日期区间的活动，返回分页摘要与总数。
 
             报名管理：
-            5. getRegistrationDetail — 按报名 ID 查询报名及关联活动详情（仅限本人或管理员）。
-            6. getMyRegistrations — 查询当前登录用户名下未取消的报名列表，无需传 userId 或姓名。
-            7. createRegistration — 为当前登录用户创建报名；需要 activityId 或 activityCode、tierName（可空）；无需传 userId。
-            8. cancelRegistration — 取消当前登录用户本人的报名；只需报名 ID，系统自动校验归属。
+            6. getRegistrationDetail — 按报名 ID 查询报名及关联活动详情（仅限本人或管理员）。
+            7. getMyRegistrations — 查询当前登录用户名下未取消的报名列表，无需传 userId 或姓名。
+            8. createRegistration — 为当前登录用户创建报名；需要 activityId 或 activityCode、tierName（可空）；无需传 userId。
+            9. cancelRegistration — 取消当前登录用户本人的报名；只需报名 ID，系统自动校验归属。
 
             统计与用户：
-            9. getDashboardOverview — 获取仪表盘概览（仅管理员可用）。
-            10. getCurrentUserProfile — 获取当前登录用户个人信息、社团活跃度等级及权益，无需传 userId。
-            11. getActivityStats — 查询各活动报名统计，可指定活动标题关键词筛选。
+            10. getDashboardOverview — 获取仪表盘概览（仅管理员可用）。
+            11. getCurrentUserProfile — 获取当前登录用户个人信息、社团活跃度等级及权益，无需传 userId。
+            12. getActivityStats — 查询各活动报名统计（仅工作人员可用），可指定活动标题关键词筛选。
 
             意图提示：用户只说「最近有什么活动/还能报什么」且未提类型时，应优先调用 listUpcomingActivities，而不是猜类型或只用提示词描述。
 
@@ -49,12 +50,13 @@ public final class CampusClubAgentPrompts {
             请先判断用户意图，再选择工具：
             - 「最近/有什么/还有什么活动」→ listUpcomingActivities
             - 「XX类型/XX地点/XX日期的活动」→ searchActivities
+            - 「近一年/近一个月/今年」或明确日期区间 → searchActivityHistory
             - 「XX社团的活动」→ getActivitiesByClub
             - 「报名XX」「我要参加」→ 先查活动，确认后 createRegistration（使用查询结果中的 id 或 activityCode）
             - 「取消报名」「退票」→ getMyRegistrations → 用户选定 → cancelRegistration
             - 「我的报名」「我报了哪些」→ getMyRegistrations
             - 「我的等级」「我的权益」「个人信息」→ getCurrentUserProfile
-            - 「今天数据」「报名统计」「多少人报名」→ 普通用户用 getActivityStats；管理员可用 getDashboardOverview
+            - 「今天数据」「报名统计」「多少人报名」→ 工作人员可用 getActivityStats；管理员可用 getDashboardOverview
             - 政策、规则、FAQ 类问题 → 优先使用 RAG 知识库检索，找不到再说不清楚
 
             【多步推理规范】

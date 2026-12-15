@@ -4,6 +4,7 @@ COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
 ARG VITE_APP_BASE_API=/api
+ARG VITE_ENABLE_DEMO_LOGIN=false
 ENV VITE_APP_BASE_API=$VITE_APP_BASE_API
 RUN npm run build
 

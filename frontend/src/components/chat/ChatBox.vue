@@ -1,274 +1,116 @@
 <script setup>
-import { ref, defineProps, defineEmits } from 'vue';
+import { nextTick, ref, watch } from 'vue';
+import { ArrowRight, ChatLineRound, Headset } from '@element-plus/icons-vue';
 
 const props = defineProps({
-  messages: {
-    type: Array,
-    default: () => []
-  },
-  placeholder: {
-    type: String,
-    default: '请输入消息'
-  },
-  emptyText: {
-    type: String,
-    default: '暂无消息'
-  },
-  userType: {
-    type: String,
-    default: 'user' // 'user' 或 'service'
-  },
-  loading: {
-    type: Boolean,
-    default: false
-  },
-  disabled: {
-    type: Boolean,
-    default: false
-  }
+  messages: { type: Array, default: () => [] },
+  placeholder: { type: String, default: '请输入消息' },
+  emptyText: { type: String, default: '暂无消息' },
+  userType: { type: String, default: 'user' },
+  loading: { type: Boolean, default: false },
+  disabled: { type: Boolean, default: false },
+  conversationReady: { type: Boolean, default: true },
+  transferred: { type: Boolean, default: false },
+  suggestions: { type: Array, default: () => [] },
+  suggestedMessage: { type: String, default: '' }
+});
+const emit = defineEmits(['send', 'closeConversation', 'transferToService']);
+const draft = ref(props.suggestedMessage);
+const history = ref(null);
+const composer = ref(null);
+
+watch(() => props.suggestedMessage, value => { if (value) draft.value = value; });
+watch(() => props.messages.at(-1)?.content, async () => {
+  const log = history.value;
+  const shouldScroll = !log || log.scrollHeight - log.scrollTop - log.clientHeight < 130 ||
+    ['user', 'service'].includes(props.messages.at(-1)?.type);
+  await nextTick();
+  if (history.value && shouldScroll) history.value.scrollTop = history.value.scrollHeight;
 });
 
-const emit = defineEmits(['send', 'closeConversation', 'transferToService']);
+function sendMessage() {
+  const message = draft.value.trim();
+  if (!message || props.disabled || props.loading) return;
+  draft.value = '';
+  emit('send', message);
+}
 
-const message = ref('');
+async function useSuggestion(text) {
+  if (props.disabled || props.loading) return;
+  draft.value = text;
+  await nextTick();
+  composer.value?.focus();
+}
 
-// 发送消息
-const sendMessage = () => {
-  if (message.value.trim() === '' || props.disabled) return;
-  
-  emit('send', message.value);
-  message.value = '';
-};
-
-// 快速回复按钮点击
-const quickReply = (text) => {
-  if (props.disabled) return;
-  message.value = text;
+function handleEnter(event) {
+  if (event.isComposing || event.shiftKey || event.keyCode === 229) return;
+  event.preventDefault();
   sendMessage();
-};
+}
 
-// 关闭会话
-const closeConversation = () => {
-  emit('closeConversation');
-};
-
-// 转接社团助手
-const transferToService = () => {
-  emit('transferToService');
-};
+function ownMessage(msg) {
+  return props.userType === 'user' ? msg.type === 'user' : msg.type === 'service';
+}
 </script>
 
 <template>
-  <div class="chat-box">
-    <!-- 操作按钮区域 - 仅在用户界面显示 -->
-    <div class="chat-actions" v-if="userType === 'user'">
-      <el-button 
-        type="primary" 
-        size="small" 
-        @click="transferToService" 
-        class="action-btn"
-        :loading="loading"
-        :disabled="disabled"
-      >
-        人工咨询
-      </el-button>
-      <el-button 
-        type="danger" 
-        size="small" 
-        @click="closeConversation" 
-        class="action-btn"
-        :loading="loading"
-        :disabled="disabled"
-      >
-        关闭会话
-      </el-button>
+  <section class="chat-box" aria-label="咨询会话">
+    <div v-if="userType === 'user'" class="chat-header">
+      <div class="chat-name"><span class="chat-mark"><el-icon><ChatLineRound /></el-icon></span><strong>{{ transferred ? '人工咨询' : '活动咨询' }}</strong></div>
+      <div class="chat-actions">
+        <el-button v-if="!transferred" text :icon="Headset" :disabled="!conversationReady || loading" @click="emit('transferToService')">转人工</el-button>
+        <el-button text :disabled="!conversationReady || loading" @click="emit('closeConversation')">关闭会话</el-button>
+      </div>
     </div>
-    
-    <!-- 聊天消息区域 -->
-    <div class="chat-messages" v-if="messages.length > 0">
-      <div 
-        v-for="(msg, index) in messages" 
-        :key="index" 
-        class="message"
-        :class="{ 
-          'message-user': (userType === 'user' && msg.type === 'user') || (userType === 'service' && msg.type === 'service'), 
-          'message-ai': (userType === 'user' && msg.type === 'ai'),
-          'message-customer': (userType === 'service' && msg.type === 'customer'),
-          'message-system': msg.type === 'system'
-        }"
-      >
+    <div ref="history" class="chat-messages" role="log" aria-label="会话消息" aria-relevant="additions text">
+      <div v-if="!messages.length" class="chat-empty">
+        <strong>{{ emptyText }}</strong>
+        <el-button v-if="userType === 'service'" @click="useSuggestion('您好，有什么可以帮助您的？')">填写问候</el-button>
+      </div>
+      <div v-for="(msg, index) in messages" :key="index" class="message" :class="{ own: ownMessage(msg), system: msg.type === 'system' }">
         <div class="message-content">{{ msg.content }}</div>
-        <div class="message-time">{{ msg.time }}</div>
+        <time v-if="msg.time" class="message-time">{{ msg.time }}</time>
       </div>
     </div>
-    
-    <!-- 空聊天提示 -->
-    <div class="empty-chat" v-else>
-      <div v-if="userType === 'user'" class="welcome-message">
-        <h1 class="welcome-title">让 Agent 团队一起解决</h1>
-        <p class="welcome-subtitle">活动、报名、政策与数据问题会被拆解给不同专职 Agent，并展示完整协作轨迹。</p>
+    <div class="compose">
+      <slot name="status" />
+      <div v-if="suggestions.length && !transferred" class="suggestions" aria-label="示例问题">
+        <button v-for="item in suggestions" :key="item.label" type="button" :disabled="disabled || loading" @click="useSuggestion(item.message)">{{ item.label }} <el-icon><ArrowRight /></el-icon></button>
       </div>
-      <el-empty v-else :description="emptyText">
-        <slot name="quick-actions">
-          <el-button type="primary" @click="quickReply('您好，有什么可以帮助您的？')">发送问候</el-button>
-        </slot>
-      </el-empty>
+      <form class="composer" @submit.prevent="sendMessage">
+        <textarea ref="composer" v-model="draft" rows="2" :placeholder="placeholder" aria-label="咨询消息" :disabled="disabled || loading" @keydown.enter="handleEnter"></textarea>
+        <el-button native-type="submit" type="primary" :disabled="draft.trim() === '' || disabled" :loading="loading">发送 <el-icon><ArrowRight /></el-icon></el-button>
+      </form>
     </div>
-    
-    <!-- 输入框 -->
-    <div class="input-container">
-      <el-input
-        v-model="message"
-        :placeholder="placeholder"
-        type="textarea"
-        :rows="3"
-        :disabled="disabled"
-        @keyup.enter.ctrl="sendMessage"
-      />
-      <el-button 
-        type="primary" 
-        @click="sendMessage" 
-        :disabled="message.trim() === '' || disabled"
-        :loading="loading"
-      >
-        发送
-      </el-button>
-    </div>
-  </div>
+  </section>
 </template>
 
 <style scoped>
-.chat-box {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  width: 100%;
-  box-sizing: border-box;
-  max-width: 820px;
-  margin: 0 auto;
-  background: var(--cc-surface);
-  border-radius: var(--sa-radius-lg);
-  border: 1px solid var(--cc-border);
-  box-shadow: var(--sa-shadow-card);
-  overflow: hidden;
-}
-
-.chat-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 0.5rem;
-  padding: 0.75rem 1rem;
-  background: var(--cc-paper);
-  border-bottom: 1px solid var(--cc-border);
-}
-
-.chat-messages {
-  flex: 1;
-  overflow-y: auto;
-  padding: 1.25rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.75rem;
-  background: var(--cc-paper);
-}
-
-.message {
-  max-width: 78%;
-  padding: 0.75rem 1rem;
-  border-radius: 14px;
-  position: relative;
-}
-
-.message-user {
-  align-self: flex-end;
-  background: var(--cc-accent);
-  color: #fff;
-  border-bottom-right-radius: 4px;
-}
-
-.message-ai,
-.message-customer {
-  align-self: flex-start;
-  background: var(--cc-surface);
-  color: var(--cc-ink);
-  border: 1px solid var(--cc-border);
-  border-bottom-left-radius: 4px;
-}
-
-.message-system {
-  align-self: center;
-  background: var(--cc-green-soft);
-  color: var(--cc-green);
-  max-width: 90%;
-  text-align: center;
-  padding: 0.5rem 1rem;
-  border-radius: 999px;
-  font-size: 0.8rem;
-  border: 1px solid rgba(47, 93, 78, 0.2);
-}
-
-.message-content {
-  word-break: break-word;
-  line-height: 1.55;
-  font-size: 0.95rem;
-}
-
-.message-time {
-  font-size: 0.68rem;
-  margin-top: 0.35rem;
-  text-align: right;
-  opacity: 0.75;
-}
-
-.message-ai .message-time,
-.message-customer .message-time {
-  color: var(--cc-muted);
-  opacity: 1;
-}
-
-.empty-chat {
-  flex: 1;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  background: var(--cc-paper);
-}
-
-.welcome-message {
-  text-align: center;
-  padding: 2.5rem 1.5rem;
-  max-width: 24rem;
-}
-
-.welcome-title {
-  font-family: var(--sa-font-heading);
-  font-size: clamp(1.4rem, 3.5vw, 1.85rem);
-  color: var(--cc-ink);
-  margin-bottom: 0.75rem;
-  font-weight: 700;
-}
-
-.welcome-subtitle {
-  font-size: 0.95rem;
-  color: var(--cc-muted);
-  line-height: 1.65;
-}
-
-.input-container {
-  display: flex;
-  align-items: flex-end;
-  gap: 0.75rem;
-  padding: 1rem;
-  background: var(--cc-surface);
-  border-top: 1px solid var(--cc-border);
-}
-
-.input-container .el-input {
-  flex: 1;
-}
-
-.input-container .el-button {
-  height: 44px;
-  min-width: 80px;
+.chat-box { display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; border: 1px solid var(--cc-border); border-radius: 14px; background: var(--cc-surface); overflow: hidden; }
+.chat-header { display: flex; justify-content: space-between; align-items: center; gap: 4px; padding: 11px 15px; border-bottom: 1px solid var(--cc-border); }
+.chat-name { display: flex; align-items: center; gap: 9px; white-space: nowrap; font-size: 15px; }
+.chat-mark { display: grid; place-items: center; width: 29px; height: 29px; color: var(--cc-accent); background: var(--cc-accent-soft); border-radius: 7px; }
+.chat-actions { display: flex; flex-wrap: wrap; justify-content: end; }
+.chat-actions .el-button { margin: 0; padding-inline: 8px; color: var(--cc-muted); }
+.chat-messages { display: flex; flex: 1; min-height: 0; flex-direction: column; gap: 12px; overflow-y: auto; padding: 16px; }
+.chat-empty { flex: 1; display: grid; place-content: center; justify-items: center; gap: 9px; color: var(--cc-muted); font-size: 14px; }
+.message { align-self: flex-start; max-width: min(88%, 44rem); padding: 9px 12px; border-radius: 4px 12px 12px 12px; background: var(--cc-paper-deep); }
+.message.own { align-self: flex-end; border-radius: 12px 4px 12px 12px; background: var(--cc-accent-soft); color: #20366f; }
+.message.system { align-self: center; text-align: center; border-radius: 8px; color: var(--cc-muted); background: var(--cc-paper); }
+.message-content { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.68; }
+.message-time { display: block; text-align: end; margin-top: 4px; color: var(--cc-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.compose { padding: 12px 14px; border-top: 1px solid var(--cc-border); }
+.suggestions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 9px; }
+.suggestions button { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; border: 1px solid var(--cc-border); border-radius: 6px; background: var(--cc-surface); color: var(--cc-accent); font-size: 12px; cursor: pointer; }
+.suggestions button:not(:disabled):hover { background: var(--cc-accent-soft); }
+.suggestions button:disabled { color: var(--cc-muted); cursor: default; }
+.composer { display: flex; align-items: end; gap: 8px; }
+.composer textarea { flex: 1; width: 0; min-height: 40px; max-height: 140px; background: var(--cc-surface); padding: 8px 10px; border: 1px solid var(--cc-border-strong); border-radius: 8px; resize: vertical; color: var(--cc-ink); font-size: 14px; }
+.composer textarea:disabled { background: var(--cc-paper); }
+.composer .el-button { min-height: 40px; }
+.composer .el-icon { margin-left: 5px; }
+@media (max-width: 380px) {
+  .chat-header { padding-inline: 9px; }
+  .chat-actions .el-button { padding-inline: 4px; font-size: 12px; }
 }
 </style>

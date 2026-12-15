@@ -16,7 +16,7 @@ defineProps({
   },
   color: {
     type: String,
-    default: '#c84b31',
+    default: '#244bd6',
   },
 });
 </script>
@@ -24,7 +24,7 @@ defineProps({
 <template>
   <el-card class="stat-card" shadow="never">
     <div class="stat-content">
-      <div class="stat-icon" :style="{ backgroundColor: color }">
+      <div class="stat-icon" :style="{ color }">
         <el-icon v-if="icon">
           <component :is="icon" />
         </el-icon>
@@ -38,31 +38,23 @@ defineProps({
 </template>
 
 <style scoped>
-.stat-card {
-  width: 100%;
-  transition: transform 0.2s ease, box-shadow 0.2s ease;
-}
-
-.stat-card:hover {
-  transform: translateY(-2px);
-  box-shadow: var(--sa-shadow-md) !important;
-}
+.stat-card :deep(.el-card__body) { padding: clamp(9px, 1.4vw, 17px); }
 
 .stat-content {
   display: flex;
   align-items: center;
-  gap: 1rem;
+  gap: clamp(7px, 1.2vw, 13px);
 }
 
 .stat-icon {
-  width: 52px;
-  height: 52px;
-  border-radius: 12px;
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
   display: flex;
   justify-content: center;
   align-items: center;
-  color: white;
-  font-size: 22px;
+  background: color-mix(in srgb, currentColor 11%, white);
+  font-size: 17px;
   flex-shrink: 0;
 }
 

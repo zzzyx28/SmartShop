@@ -1,8 +1,10 @@
 package com.backend.service.impl;
 
+import java.time.Clock;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -14,6 +16,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
 import com.backend.contract.ActivityDto;
+import com.backend.contract.ActivityHistoryPage;
 import com.backend.contract.RegistrationDto;
 import com.backend.contract.UserDto;
 import com.backend.exception.ForbiddenException;
@@ -41,6 +44,9 @@ public class AiServiceImpl implements AiService {
 
     @Autowired
     private UserClient userService;
+
+    @Autowired
+    private Clock campusClock;
 
     @Override
     public void cancelRegistration(Long registrationId) {
@@ -128,6 +134,43 @@ public class AiServiceImpl implements AiService {
             throw new RuntimeException("未找到符合条件的活动");
         }
         return activities;
+    }
+
+    @Override
+    public ActivityHistoryPage searchActivityHistory(ActivityPeriod period, String startDate, String endDate,
+            Integer page, String activityType, String venue) {
+        LocalDate from;
+        LocalDate to;
+        if (period == null || period == ActivityPeriod.CUSTOM) {
+            if (!StringUtils.hasText(startDate) || !StringUtils.hasText(endDate)) {
+                throw new IllegalArgumentException("请提供活动起止日期，或选择近一年、近一个月、今年");
+            }
+            try {
+                from = LocalDate.parse(startDate.strip());
+                to = LocalDate.parse(endDate.strip());
+            } catch (java.time.format.DateTimeParseException invalid) {
+                throw new IllegalArgumentException("活动日期须为有效的 yyyy-MM-dd，例如 2026-03-01");
+            }
+        } else {
+            if (StringUtils.hasText(startDate) || StringUtils.hasText(endDate)) {
+                throw new IllegalArgumentException("相对时间范围与显式起止日期请选择一种");
+            }
+            LocalDate today = LocalDate.now(campusClock);
+            from = switch (period) {
+                case PAST_YEAR -> today.minusYears(1);
+                case PAST_MONTH -> today.minusMonths(1);
+                case THIS_YEAR -> today.withDayOfYear(1);
+                case CUSTOM -> throw new IllegalStateException("显式日期已在前面处理");
+            };
+            to = period == ActivityPeriod.THIS_YEAR ? today.with(TemporalAdjusters.lastDayOfYear()) : today;
+        }
+        int pageNumber = page == null ? 1 : page;
+        if (from.isAfter(to) || pageNumber < 1) {
+            throw new IllegalArgumentException("开始日期不能晚于结束日期，页码从 1 开始");
+        }
+        return activityService.searchActivityHistory(from.toString(), to.toString(), pageNumber,
+                StringUtils.hasText(activityType) ? activityType.strip() : null,
+                StringUtils.hasText(venue) ? venue.strip() : null);
     }
 
     @Override

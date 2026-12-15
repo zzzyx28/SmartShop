@@ -22,10 +22,13 @@ const selectCustomer = (customer) => {
 
 <template>
   <div class="customer-list">
-    <div
+    <p v-if="!customers.length" class="empty-customers">暂无分配会话</p>
+    <button
       v-for="customer in customers"
       :key="customer.id"
+      type="button"
       class="customer-item"
+      :aria-pressed="currentCustomerId === customer.id"
       :class="{ active: currentCustomerId === customer.id }"
       @click="selectCustomer(customer)"
     >
@@ -38,7 +41,7 @@ const selectCustomer = (customer) => {
         <div class="customer-time">{{ customer.time }}</div>
         <el-badge v-if="customer.unread > 0" :value="customer.unread" class="unread-badge" />
       </div>
-    </div>
+    </button>
   </div>
 </template>
 
@@ -51,7 +54,11 @@ const selectCustomer = (customer) => {
 .customer-item {
   display: flex;
   align-items: center;
-  padding: 14px 16px;
+  width: 100%;
+  text-align: left;
+  padding: 9px 10px;
+  border: 0;
+  background: var(--cc-surface);
   border-bottom: 1px solid var(--sa-border, #e2e8f0);
   cursor: pointer;
   transition: background-color 0.2s ease, border-color 0.2s ease;
@@ -63,8 +70,8 @@ const selectCustomer = (customer) => {
 }
 
 .customer-item.active {
-  background: linear-gradient(90deg, rgba(37, 99, 235, 0.1), rgba(37, 99, 235, 0.02));
-  border-left-color: var(--sa-primary-bright, #2563eb);
+  background: var(--cc-accent-soft);
+  border-left-color: var(--cc-accent);
 }
 
 .customer-info {
@@ -102,4 +109,5 @@ const selectCustomer = (customer) => {
 .unread-badge {
   margin-top: 2px;
 }
+.empty-customers { padding: 12px; color: var(--cc-muted); font-size: 13px; }
 </style>

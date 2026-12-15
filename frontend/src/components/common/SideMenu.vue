@@ -21,7 +21,6 @@ const handleSelect = (index) => {
 
 <template>
   <div class="side-menu">
-    <div class="menu-label">管理菜单</div>
     <el-menu :default-active="activeMenu" class="menu" @select="handleSelect">
       <el-menu-item v-for="item in menuItems" :key="item.index" :index="item.index">
         <el-icon v-if="item.icon">
@@ -34,54 +33,14 @@ const handleSelect = (index) => {
 </template>
 
 <style scoped>
-.side-menu {
-  height: 100%;
-  background: var(--cc-surface);
-  padding: 0.75rem 0;
-}
-
-.menu-label {
-  padding: 0.5rem 1.25rem 0.75rem;
-  font-size: 0.7rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--cc-muted);
-}
-
-.menu {
-  height: calc(100% - 2rem);
-  border-right: none;
-  background: transparent;
-  padding: 0 0.5rem;
-}
-
-:deep(.el-menu-item) {
-  height: 44px;
-  line-height: 44px;
-  margin: 2px 0;
-  border-radius: var(--sa-radius-sm);
-  transition: var(--sa-transition);
-  font-weight: 500;
-  color: var(--cc-ink-soft);
-}
-
-:deep(.el-menu-item:hover) {
-  background-color: var(--cc-paper) !important;
-  color: var(--cc-ink) !important;
-}
-
-:deep(.el-menu-item.is-active) {
-  background: var(--cc-accent-soft) !important;
-  color: var(--cc-accent) !important;
-  font-weight: 600;
-  border-left: 3px solid var(--cc-accent);
-  padding-left: calc(var(--el-menu-base-level-padding) - 3px) !important;
-}
-
-:deep(.el-icon) {
-  margin-right: 10px;
-  font-size: 17px;
-  color: inherit;
+.side-menu { background: var(--cc-surface); padding: 13px 11px; }
+.menu { border: 0; background: transparent; }
+:deep(.el-menu-item) { height: 41px; margin-bottom: 3px; border-radius: 7px; color: var(--cc-ink-soft); }
+:deep(.el-menu-item.is-active) { color: var(--cc-accent); background: var(--cc-accent-soft); font-weight: 700; }
+:deep(.el-menu-item .el-icon) { margin-right: 7px; }
+@media (max-width: 740px) {
+  .side-menu { padding: 6px 11px; }
+  .menu { display: flex; width: max-content; }
+  :deep(.el-menu-item) { height: 36px; margin: 0 4px 0 0; padding-inline: 10px; font-size: 13px; }
 }
 </style>

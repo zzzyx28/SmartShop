@@ -7,7 +7,7 @@ token=$(python3 - <<'PY'
 import json,urllib.request,time
 for attempt in range(30):
  try:
-  r=urllib.request.Request('http://localhost:8080/api/auth/login',data=json.dumps({'username':'alice123','password':'pass123','role':'user'}).encode(),headers={'Content-Type':'application/json'})
+  r=urllib.request.Request('http://localhost:8080/api/auth/login',data=json.dumps({'username':'demo_student','password':'Campus123','role':'user'}).encode(),headers={'Content-Type':'application/json'})
   print(json.load(urllib.request.urlopen(r,timeout=3))['data']);break
  except Exception:
   if attempt==29:raise

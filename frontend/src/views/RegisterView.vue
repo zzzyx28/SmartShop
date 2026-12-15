@@ -1,4 +1,5 @@
 <script setup>
+import BrandMark from '@/components/common/BrandMark.vue';
 import { ref, reactive } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
@@ -150,6 +151,7 @@ const goToLogin = () => {
   <div class="register-container cc-page-bg">
     <div class="register-box">
       <div class="register-header">
+        <RouterLink class="auth-brand" to="/login" aria-label="返回登录"><BrandMark /></RouterLink>
         <h2>注册账号</h2>
       </div>
 
@@ -264,13 +266,11 @@ const goToLogin = () => {
 <style scoped>
 .register-container {
   width: 100%;
-  height: 100%;
+  min-height: 100%;
   display: flex;
   justify-content: center;
   align-items: center;
   box-sizing: border-box;
-  position: absolute;
-  inset: 0;
   padding: 1.25rem;
 }
 
@@ -279,7 +279,7 @@ const goToLogin = () => {
   max-width: 600px;
   background: var(--cc-surface);
   border-radius: var(--sa-radius-lg);
-  padding: 2.5rem;
+  padding: clamp(18px, 5vw, 36px);
   box-shadow: var(--sa-shadow-md);
   border: 1px solid var(--cc-border);
 }
@@ -350,4 +350,5 @@ const goToLogin = () => {
     padding: 30px 20px;
   }
 }
+.auth-brand { display: inline-flex; margin-bottom: 17px; }
 </style>

@@ -6,6 +6,7 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 import java.util.List;
 import com.backend.agent.orchestration.RunBudget;
 import com.backend.config.AgentRuntimeProperties;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.openai.api.OpenAiApi;
 import org.springframework.http.MediaType;
@@ -15,6 +16,26 @@ import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.client.DefaultResponseErrorHandler;
 
 class OpenAiCompatibleAgentModelTest {
+    @Test void deepSeekRequestsPreserveToolChoiceAndDisableThinking() {
+        var builder = RestClient.builder()
+                .requestInterceptor(OpenAiCompatibleAgentModel.deepSeekToolMode(new ObjectMapper()));
+        var server = MockRestServiceServer.bindTo(builder).build();
+        String endpoint = "https://model.invalid/v1/chat/completions";
+        server.expect(requestTo(endpoint))
+                .andExpect(jsonPath("$.model").value("deepseek-flash"))
+                .andExpect(jsonPath("$.tool_choice").value("required"))
+                .andExpect(jsonPath("$.thinking.type").value("disabled"))
+                .andRespond(withSuccess());
+
+        builder.build().post().uri(endpoint).contentType(MediaType.APPLICATION_JSON)
+                .body("""
+                      {"model":"deepseek-flash","tool_choice":"required"}
+                      """)
+                .retrieve().toBodilessEntity();
+
+        server.verify();
+    }
+
     @Test void sendsNativeToolSchemaReturnsCallAndAccountsForUsageWithoutAutoExecutingIt() {
         var builder = RestClient.builder();
         var server = MockRestServiceServer.bindTo(builder).build();

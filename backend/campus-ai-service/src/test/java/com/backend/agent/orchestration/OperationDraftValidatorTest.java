@@ -24,6 +24,12 @@ class OperationDraftValidatorTest {
         var cancelled = tasks("getMyRegistrations", Map.of("registrationId", 55, "userId", 7, "status", 2));
         assertThrows(IllegalArgumentException.class, () -> validator.validate(draft, cancelled, 7L));
     }
+
+    @Test void scheduledActivityCannotProduceARegistrationDraft() {
+        var source = tasks("listUpcomingActivities", Map.of("id", 123, "title", "春季社团体验日", "phase", "SCHEDULED"));
+        assertThrows(IllegalArgumentException.class, () -> validator.validate(create(123L, null), source, 7L));
+    }
+
     private OperationDraft create(Long id, String tier) { return new OperationDraft(OperationDraft.Action.CREATE, id, null, tier, null, "", List.of("source")); }
     private List<AgentTaskExecution> tasks(String tool, Object data) {
         var result = new ExpertResult(ExpertResult.Status.SUCCESS, "查询结果", List.of(), List.of(), "",

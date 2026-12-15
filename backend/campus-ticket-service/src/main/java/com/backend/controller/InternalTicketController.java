@@ -8,6 +8,7 @@ import com.backend.security.InternalAuth;
 import com.backend.exception.ForbiddenException;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.format.annotation.DateTimeFormat;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
 @RestController
@@ -28,6 +29,13 @@ public class InternalTicketController {
  @GetMapping("/activities/search") public List<Activity> search(@RequestParam(required=false) String type,@RequestParam(required=false) String venue,
  @RequestParam(required=false) @DateTimeFormat(iso=DateTimeFormat.ISO.DATE_TIME) LocalDateTime start,
  @RequestParam(required=false) @DateTimeFormat(iso=DateTimeFormat.ISO.DATE_TIME) LocalDateTime end){allowed();return activities.searchActivities(type,venue,start,end);}
+ @GetMapping("/activities/history")
+ public ActivityHistoryPage history(@RequestParam @DateTimeFormat(iso=DateTimeFormat.ISO.DATE) LocalDate startDate,
+         @RequestParam @DateTimeFormat(iso=DateTimeFormat.ISO.DATE) LocalDate endDate,
+         @RequestParam int page, @RequestParam(required=false) String type, @RequestParam(required=false) String venue) {
+     allowed();
+     return activities.searchActivityHistory(startDate, endDate, page, type, venue);
+ }
  @GetMapping("/registrations/user/{id}") public List<Registration> user(@PathVariable Long id){allowed();AuthContext.ensureSelfOrServiceOrAdmin(id);return registrations.listByUserId(id);}
  @GetMapping("/registrations/activity/{id}") public List<Registration> activity(@PathVariable Long id){staff();return registrations.listByActivityId(id);}
  @GetMapping("/registrations/{id}/detail") public RegistrationDetail detail(@PathVariable Long id){owned(id);return registrations.getRegistrationDetailById(id);}

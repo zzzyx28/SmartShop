@@ -21,7 +21,9 @@
 
 AI 可通过 `.env` 调整 `AGENT_MAX_CONCURRENT_RUNS`（默认 16）、`AGENT_MAX_CONCURRENT_RUNS_PER_USER`（2）、`AGENT_MAX_CONCURRENT_MODEL_CALLS`（8）、`AGENT_MODEL_ADMISSION_WAIT_MILLIS`（1000）、`AGENT_RUN_TIMEOUT_SECONDS`（120）和 `AGENT_APPROVAL_TTL_SECONDS`（300），重新创建 AI 容器生效。参数用于本地实验，需按真实供应商配额与实测延迟重新选择。无执行名额时创建/确认返回 429；不为新请求建立无界排队。
 
-候补递补可通过 `WAITLIST_MAX_PROMOTIONS`（默认 100）、`WAITLIST_RECONCILE_MS`（2000）、`WAITLIST_RECONCILE_BATCH`（100）和 `WAITLIST_RECONCILE_ENABLED`（true）调整。单次取消事务只处理有限个递补，剩余由定时补偿继续；关闭补偿后只能在下次取消或入队时触发递补。
+后台递补默认每 2 秒扫描，单轮最多处理 100 个票档，每个票档单次事务最多递补 100 人。可通过 `WAITLIST_RECONCILE_MS`、`WAITLIST_RECONCILE_BATCH` 和 `WAITLIST_MAX_PROMOTIONS` 调整。设置 `WAITLIST_RECONCILE_ENABLED=false` 时，取消或入队恢复同步递补。
+
+Ticket 的 Flyway `V6` 迁移新增活动用户锁表。演示环境允许补应用版本低于演示数据的迁移，已有演示库随服务启动补齐迁移。
 
 ## 验证和扩容
 
@@ -50,7 +52,9 @@ Prometheus 位于 `localhost:9090`，Grafana 位于 `localhost:3000`，本地默
 
 ## 数据与恢复
 
-三个服务账号只拥有各自数据库。演示数据由 `demo` profile 的 Flyway V100 脚本创建，原来的 `campusclub` 库不会被修改。Outbox 与通知 worker 使用数据库租约；Broker 恢复后待发送事件继续投递。管理员在 `/api/admin/notifications` 查看 `FAILED` 和 `UNCERTAIN`，核对供应商记录后以 `confirmed=true` 调用补发接口。
+三个服务账号分别访问各自的微服务数据库。`demo` profile 先运行 `V100` 基础数据迁移，再执行各服务后续的演示迁移。User `V101` 和 `V102` 更新演示登录名和展示姓名，Ticket `V102` 和 `V103` 将活动迁到 2026 至 2027 年并补充票档场景。升级复用已有用户和活动 ID，保留关联的报名和会话。演示步骤见[演示数据](../data/README.md)。
+
+Outbox 与通知 worker 使用数据库租约，Broker 恢复后待发送事件继续投递。管理员在 `/api/admin/notifications` 查看 `FAILED` 和 `UNCERTAIN`，核对供应商记录后以 `confirmed=true` 调用补发接口。
 
 清空本次微服务数据：
 

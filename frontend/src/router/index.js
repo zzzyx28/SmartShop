@@ -27,8 +27,19 @@ const router = createRouter({
     {
       path: '/user',
       name: 'user',
-      component: () => import('../views/UserView.vue'),
+      component: () => import('../views/ActivitiesView.vue'),
       meta: { requiresAuth: true, role: 'user' }
+    },
+    {
+      path: '/assistant',
+      name: 'assistant',
+      component: () => import('../views/AssistantView.vue'),
+      meta: { requiresAuth: true, role: 'user' }
+    },
+    {
+      path: '/showcase',
+      name: 'showcase',
+      component: () => import('../views/ShowcaseView.vue')
     },
     {
       path: '/service',

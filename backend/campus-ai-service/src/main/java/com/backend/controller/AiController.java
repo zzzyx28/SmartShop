@@ -76,6 +76,7 @@ public class AiController {
                         "getMyRegistrations",
                         "getActivityByTicketCode",
                         "searchActivities",
+                        "searchActivityHistory",
                         "getActivitiesByClub",
                         "listUpcomingActivities",
                         "getDashboardOverview",

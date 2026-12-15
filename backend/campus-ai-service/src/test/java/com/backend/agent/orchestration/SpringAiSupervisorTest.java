@@ -31,6 +31,19 @@ class SpringAiSupervisorTest {
         });
         assertEquals(SupervisorDecision.Action.FINISH, new SpringAiSupervisor(model, mapper, properties).decide(context(2), new RunBudget(64000, 0)).action());
     }
+
+    @Test void acceptsAnIndependentDelegationWithNoContextTaskIds() {
+        AgentModel model = mock(AgentModel.class);
+        var call = new AgentModel.Call("call", "delegateTask", """
+                {"agent":"REGISTRATION_SPECIALIST","objective":"查询本人有效报名"}
+                """);
+        when(model.complete(anyList(), anyList(), any())).thenReturn(new AgentModel.Reply(null, List.of(call)));
+
+        var decision = new SpringAiSupervisor(model, mapper, new AgentRuntimeProperties())
+                .decide(context(1), new RunBudget(64000, 0));
+
+        assertEquals(List.of(), decision.tasks().getFirst().contextTaskIds());
+    }
     @Test void staticBaselineUsesOriginalRouterWithoutModelPlanning() {
         var properties = new AgentRuntimeProperties(); properties.setPlanningMode(AgentRuntimeProperties.PlanningMode.STATIC);
         AgentModel model = mock(AgentModel.class);
@@ -44,6 +57,19 @@ class SpringAiSupervisorTest {
         when(model.complete(anyList(), anyList(), any())).thenReturn(new AgentModel.Reply(null, List.of(call, call)));
         assertThrows(IllegalArgumentException.class, () -> new SpringAiSupervisor(model, mapper, new AgentRuntimeProperties()).decide(context(1), new RunBudget(64000, 0)));
     }
+
+    @Test void clarificationWithoutEvidenceReferencesContinuesTheConversation() {
+        AgentModel model = mock(AgentModel.class);
+        var call = new AgentModel.Call("call", "askUser", "{\"answer\":\"你想报名哪一场活动？\"}");
+        when(model.complete(anyList(), anyList(), any())).thenReturn(new AgentModel.Reply(null, List.of(call)));
+
+        var decision = new SpringAiSupervisor(model, mapper, new AgentRuntimeProperties())
+                .decide(context(1), new RunBudget(64000, 0));
+
+        assertEquals(SupervisorDecision.Action.ASK_USER, decision.action());
+        assertEquals(List.of(), decision.evidenceRefs());
+    }
+
     @Test void directRepliesCannotSmuggleModelGeneratedFactsIntoTheAnswer() {
         mapper.configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
         AgentModel model = mock(AgentModel.class);

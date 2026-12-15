@@ -8,6 +8,7 @@ import com.backend.entity.TicketTier;
 import com.backend.contract.UserDto;
 import com.backend.service.ActivityService;
 import com.backend.service.RegistrationService;
+import com.backend.service.TicketWriteLocks;
 import com.backend.service.WaitlistService;
 import com.backend.client.UserClient;
 import com.backend.messaging.OutboxStore;
@@ -45,6 +46,9 @@ public class RegistrationServiceImpl extends ServiceImpl<RegistrationMapper, Reg
     @Autowired
     private WaitlistService waitlist;
 
+    @Autowired
+    private TicketWriteLocks locks;
+
     @Override
     public List<Registration> listByUserId(Long userId) {
         LambdaQueryWrapper<Registration> q = new LambdaQueryWrapper<>();
@@ -64,26 +68,8 @@ public class RegistrationServiceImpl extends ServiceImpl<RegistrationMapper, Reg
     @Override
     @Transactional(rollbackFor = Exception.class, isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public Registration createRegistration(Long userId, Long activityId, String tierName) {
-        waitlist.lockActivity(activityId);
-        Activity activity = activityService.getById(activityId);
-        if (activity == null) {
-            throw new IllegalStateException("活动不存在");
-        }
-        if (activity.getStatus() == null || activity.getStatus() != 1) {
-            throw new IllegalStateException("该活动当前不可报名");
-        }
-
-        LambdaQueryWrapper<Registration> duplicateQuery = new LambdaQueryWrapper<>();
-        duplicateQuery.eq(Registration::getUserId, userId)
-                .eq(Registration::getActivityId, activityId)
-                .eq(Registration::getStatus, 1);
-        if (count(duplicateQuery) > 0) {
-            throw new IllegalStateException("您已报名该活动，请勿重复报名");
-        }
-
-        if (waitlist.hasWaitingUser(activityId, userId)) {
-            throw new IllegalStateException("您已加入候补，请先退出候补");
-        }
+        var window = locks.shareActivity(activityId);
+        window.requireOpen();
 
         TicketTier selectedTier;
         if (tierName != null && !tierName.isBlank()) {
@@ -97,12 +83,17 @@ public class RegistrationServiceImpl extends ServiceImpl<RegistrationMapper, Reg
                 throw new IllegalStateException("该活动未配置默认票档");
             }
         }
-        if (waitlist.hasWaitingTier(selectedTier.getId())) {
-            throw new IllegalStateException("该票档有候补用户，请加入候补");
+        if (selectedTier.getCapacity() <= 0) {
+            // 已满时用读查询返回业务结果，避免高峰期每个失败请求都排队抢库存锁。
+            checkNoParticipation(activityId, userId);
+            checkTierAvailability(selectedTier);
         }
-        if (selectedTier.getCapacity() == null || selectedTier.getCapacity() <= 0) {
-            throw new IllegalStateException("所选票档名额已满");
-        }
+
+        selectedTier = lockExistingTier(activityId, selectedTier.getId());
+        locks.lockParticipant(activityId, userId);
+        window.requireOpen();
+        checkNoParticipation(activityId, userId);
+        checkTierAvailability(selectedTier);
 
         int decremented = ticketTierMapper.decrementCapacityIfAvailable(selectedTier.getId());
         if (decremented == 0) {
@@ -118,7 +109,9 @@ public class RegistrationServiceImpl extends ServiceImpl<RegistrationMapper, Reg
         registration.setTotalPrice(selectedTier.getPrice());
         registration.setStatus(1);
 
-        save(registration);
+        if (!save(registration)) {
+            throw new IllegalStateException("创建报名失败");
+        }
         enqueueNotification(registration, 1);
 
         return registration;
@@ -131,11 +124,12 @@ public class RegistrationServiceImpl extends ServiceImpl<RegistrationMapper, Reg
         if (registration == null) {
             return false;
         }
-        waitlist.lockActivity(registration.getActivityId());
-        registration = getById(registrationId);
         if (registration.getStatus() == null || registration.getStatus() != 1) {
             throw new IllegalStateException("仅已报名的记录可取消");
         }
+        var window = locks.shareActivity(registration.getActivityId());
+        lockExistingTier(registration.getActivityId(), registration.getTicketTierId());
+        locks.lockParticipant(registration.getActivityId(), registration.getUserId());
 
         UpdateWrapper<Registration> cancelUpdate = new UpdateWrapper<>();
         cancelUpdate.eq("id", registrationId)
@@ -146,11 +140,9 @@ public class RegistrationServiceImpl extends ServiceImpl<RegistrationMapper, Reg
             throw new IllegalStateException("报名状态已变更，请刷新后重试");
         }
         ticketTierMapper.incrementCapacity(registration.getTicketTierId(), registration.getTicketCount());
-        if (updated) {
-            enqueueNotification(registration, 2);
-            waitlist.promote(registration.getActivityId(), registration.getTicketTierId());
-        }
-        return updated;
+        enqueueNotification(registration, 2);
+        waitlist.promoteInlineIfReconciliationDisabled(window, registration.getTicketTierId());
+        return true;
     }
 
     @Override
@@ -163,11 +155,39 @@ public class RegistrationServiceImpl extends ServiceImpl<RegistrationMapper, Reg
         if (registration.getStatus() == null || registration.getStatus() != 1) {
             throw new IllegalStateException("仅已报名的记录可标记为已参加");
         }
-        waitlist.lockActivity(registration.getActivityId());
+        locks.shareActivity(registration.getActivityId());
+        lockExistingTier(registration.getActivityId(), registration.getTicketTierId());
+        locks.lockParticipant(registration.getActivityId(), registration.getUserId());
         UpdateWrapper<Registration> complete = new UpdateWrapper<>();
         complete.eq("id", registrationId).eq("status", 1).set("status", 3);
         if (!update(complete)) throw new IllegalStateException("报名状态已变更");
         return true;
+    }
+
+    private TicketTier lockExistingTier(Long activityId, Long tierId) {
+        TicketTier tier = ticketTierMapper.lockById(activityId, tierId);
+        if (tier == null) {
+            throw new IllegalStateException("所选票档不存在");
+        }
+        return tier;
+    }
+
+    private void checkNoParticipation(Long activityId, Long userId) {
+        if (registrationMapper.hasActiveRegistration(activityId, userId)) {
+            throw new IllegalStateException("您已报名该活动，请勿重复报名");
+        }
+        if (waitlist.hasWaitingUser(activityId, userId)) {
+            throw new IllegalStateException("您已加入候补，请先退出候补");
+        }
+    }
+
+    private void checkTierAvailability(TicketTier tier) {
+        if (waitlist.hasWaitingTier(tier.getId())) {
+            throw new IllegalStateException("该票档有候补用户，请加入候补");
+        }
+        if (tier.getCapacity() <= 0) {
+            throw new IllegalStateException("所选票档名额已满");
+        }
     }
 
     @Override

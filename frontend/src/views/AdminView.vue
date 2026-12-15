@@ -10,11 +10,10 @@ import PromptsManagement from '@/components/admin/PromptsManagement.vue';
 import KnowledgeManagement from '@/components/admin/KnowledgeManagement.vue';
 import AccountsManagement from '@/components/admin/AccountsManagement.vue';
 import LogsManagement from '@/components/admin/LogsManagement.vue';
-import { parseJwt } from '@/utils/jwt';
+import NotificationManagement from '@/components/admin/NotificationManagement.vue';
 import { dashboardApi } from '@/api/dashboard';
 import { ElMessage } from 'element-plus';
 
-const username = ref('管理员');
 const activeMenu = ref('dashboard');
 const loading = ref(false);
 
@@ -27,30 +26,15 @@ let registrationChart = null;
 // 仪表盘数据
 const dashboardData = reactive({
   stats: [
-    { title: '今日活动', value: 0, icon: 'Location', color: '#c84b31' },
-    { title: '今日报名', value: 0, icon: 'Ticket', color: '#2f5d4e' },
-    { title: '活跃用户', value: 0, icon: 'User', color: '#b8860b' },
-    { title: '助手工单', value: 0, icon: 'Service', color: '#7a5c3a' }
+    { title: '今日活动', value: 0, icon: 'Location', color: '#244bd6' },
+    { title: '今日报名', value: 0, icon: 'Ticket', color: '#21634c' },
+    { title: '活跃用户', value: 0, icon: 'User', color: '#825600' },
+    { title: '助手工单', value: 0, icon: 'Service', color: '#725095' }
   ],
   dates: [],
   dailyActivities: [],
   dailyRegistrations: []
 });
-
-// 从 token 中获取用户信息
-const loadUserInfo = () => {
-  try {
-    const token = localStorage.getItem('token');
-    if (token) {
-      const userData = parseJwt(token);
-      if (userData && userData.username) {
-        username.value = userData.username;
-      }
-    }
-  } catch (error) {
-    console.error('获取用户信息失败', error);
-  }
-};
 
 // 加载仪表盘数据
 const loadDashboardData = async () => {
@@ -96,10 +80,6 @@ const initCharts = async () => {
       }
       activityChart = echarts.init(activityChartRef.value);
       const activityOption = {
-        title: {
-          text: '近期活动数量趋势',
-          left: 'center'
-        },
         tooltip: {
           trigger: 'axis',
           axisPointer: {
@@ -124,7 +104,7 @@ const initCharts = async () => {
             type: 'bar',
             data: dashboardData.dailyActivities,
             itemStyle: {
-              color: '#c84b31',
+              color: '#244bd6',
               borderRadius: [6, 6, 0, 0]
             }
           }
@@ -145,10 +125,6 @@ const initCharts = async () => {
       }
       registrationChart = echarts.init(registrationChartRef.value);
       const registrationOption = {
-        title: {
-          text: '近期报名数量趋势',
-          left: 'center'
-        },
         tooltip: {
           trigger: 'axis'
         },
@@ -171,13 +147,10 @@ const initCharts = async () => {
             data: dashboardData.dailyRegistrations,
             smooth: true,
             itemStyle: {
-              color: '#2f5d4e'
+              color: '#21634c'
             },
             areaStyle: {
-              color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-                { offset: 0, color: 'rgba(47, 93, 78, 0.4)' },
-                { offset: 1, color: 'rgba(47, 93, 78, 0.05)' }
-              ])
+              color: '#dceee5'
             }
           }
         ],
@@ -205,7 +178,6 @@ const resizeCharts = () => {
 
 // 组件挂载时初始化
 onMounted(() => {
-  loadUserInfo();
   loadDashboardData();
   
   // 监听窗口大小变化
@@ -244,6 +216,7 @@ const menuItems = [
   { index: 'prompts', title: '提示词管理', icon: 'ChatLineRound' },
   { index: 'knowledge', title: '知识库管理', icon: 'Document' },
   { index: 'accounts', title: '账号管理', icon: 'UserFilled' },
+  { index: 'notifications', title: '通知记录', icon: 'Message' },
   { index: 'logs', title: '日志信息', icon: 'List' }
 ];
 </script>
@@ -251,7 +224,7 @@ const menuItems = [
 <template>
   <div class="admin-container">
     <!-- 使用通用顶部导航栏组件 -->
-    <HeaderNav :username="username" />
+    <HeaderNav />
     
     <!-- 主要内容区域 -->
     <main class="main-content">
@@ -269,7 +242,7 @@ const menuItems = [
       <div class="content-area">
         <!-- 仪表盘 -->
         <div v-if="activeMenu === 'dashboard'">
-          <h2 class="cc-page-title">仪表盘</h2>
+          <h1 class="cc-page-title">运营概览</h1>
           <div v-loading="loading" class="stats-container">
             <!-- 使用统计卡片组件 -->
             <StatCard 
@@ -338,6 +311,11 @@ const menuItems = [
         </div>
         
         <!-- 日志信息 -->
+        <div v-if="activeMenu === 'notifications'">
+          <h2 class="cc-page-title">通知记录</h2>
+          <NotificationManagement />
+        </div>
+
         <div v-if="activeMenu === 'logs'">
           <h2 class="cc-page-title">日志信息</h2>
           <LogsManagement />
@@ -348,113 +326,18 @@ const menuItems = [
 </template>
 
 <style scoped>
-.admin-container {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  width: 100%;
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
+.admin-container { display: flex; flex-direction: column; }
+.main-content { flex: 1; display: grid; grid-template-columns: 214px minmax(0, 1fr); min-height: 0; }
+.sidebar { border-right: 1px solid var(--cc-border); background: var(--cc-surface); overflow: auto; }
+.content-area { width: 100%; max-width: 1440px; margin-inline: auto; padding: 27px clamp(16px, 3vw, 43px); overflow: auto; }
+.stats-container { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 13px; margin-bottom: 17px; }
+.row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
+.chart-card :deep(.el-card__header) { font-weight: 700; padding: 13px 16px; }
+.chart-container { height: 290px; width: 100%; }
+@media (max-width: 970px) { .stats-container { grid-template-columns: repeat(2, minmax(0, 1fr)); } .row { grid-template-columns: 1fr; } }
+@media (max-width: 740px) {
+  .main-content { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
+  .sidebar { overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--cc-border); }
+  .content-area { padding-top: 18px; }
 }
-
-.main-content {
-  flex: 1;
-  display: flex;
-  background: var(--cc-paper);
-  width: 100%;
-  box-sizing: border-box;
-  height: calc(100% - var(--cc-header-h, 60px));
-  overflow: hidden;
-}
-
-.sidebar {
-  width: 240px;
-  height: 100%;
-  background: var(--cc-surface);
-  border-right: 1px solid var(--cc-border);
-  overflow-y: auto;
-}
-
-.content-area {
-  flex: 1;
-  padding: 1.5rem 1.75rem;
-  overflow-y: auto;
-  background: var(--cc-paper);
-  background-image:
-    radial-gradient(ellipse 70% 50% at 100% 0%, rgba(200, 75, 49, 0.05), transparent 50%);
-}
-
-.page-title {
-  display: none;
-}
-
-.stats-container {
-  display: flex;
-  justify-content: space-between;
-  margin-bottom: 20px;
-  gap: 20px;
-  width: 100%;
-}
-
-.stats-container > div {
-  flex: 1;
-}
-
-.row {
-  display: flex;
-  justify-content: space-between;
-  margin-bottom: 20px;
-  gap: 20px;
-  width: 100%;
-}
-
-.chart-card {
-  flex: 1;
-}
-
-.chart-card :deep(.el-card__header) {
-  font-weight: 600;
-  color: var(--sa-text, #0f172a);
-  border-bottom: 1px solid var(--sa-border, #e2e8f0);
-  padding: 16px 20px;
-}
-
-.card-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.chart-container {
-  height: 300px;
-  width: 100%;
-}
-
-/* 响应式处理 */
-@media (max-width: 992px) {
-  .row {
-    flex-direction: column;
-  }
-  
-  .chart-card {
-    margin-bottom: 20px;
-  }
-  
-  .stats-container {
-    flex-wrap: wrap;
-  }
-  
-  .stats-container > div {
-    flex-basis: calc(50% - 10px);
-  }
-}
-
-@media (max-width: 768px) {
-  .stats-container > div {
-    flex-basis: 100%;
-  }
-}
-</style> 
+</style>

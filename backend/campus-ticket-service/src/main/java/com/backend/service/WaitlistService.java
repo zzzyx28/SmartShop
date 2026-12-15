@@ -1,5 +1,6 @@
 package com.backend.service;
 
+import com.backend.contract.ActivityPhase;
 import com.backend.contract.RegistrationNotification;
 import com.backend.dao.mapper.RegistrationMapper;
 import com.backend.dao.mapper.TicketTierMapper;
@@ -23,14 +24,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 活动候补队列。
- *
- * <p>进入 Ticket 业务变更后，先锁定 activity 行，再按 activity → ticket_tier →
- * registration/waitlist 的固定顺序访问数据。活动级锁换来了跨票档的互斥和可解释的
- * 入队顺序，代价是同一活动的写入串行化；不同活动互不阻塞。</p>
- *
- * <p>递补在取消事务中同步完成，单次最多 {@code app.waitlist.max-promotions-per-transaction}
- * 个；未完成的递补由 {@link #reconcile()} 定时续跑。</p>
+ * 票档内按入队 ID 排序。后台从数据库中的空余名额和有效候补恢复待处理的递补。
  */
 @Slf4j
 @Service
@@ -42,6 +36,7 @@ public class WaitlistService {
     static final String INVALID = "INVALID";
 
     private final JdbcTemplate jdbc;
+    private final TicketWriteLocks locks;
     private final TicketTierMapper tiers;
     private final RegistrationMapper registrations;
     private final OutboxStore outbox;
@@ -49,8 +44,10 @@ public class WaitlistService {
     private final int maxPromotionsPerTx;
     private final int reconcileBatch;
     private final boolean reconcileEnabled;
+    private volatile long lastScannedTierId;
 
     public WaitlistService(JdbcTemplate jdbc,
+                           TicketWriteLocks locks,
                            TicketTierMapper tiers,
                            RegistrationMapper registrations,
                            OutboxStore outbox,
@@ -59,6 +56,7 @@ public class WaitlistService {
                            @Value("${app.waitlist.reconcile-batch:100}") int reconcileBatch,
                            @Value("${app.waitlist.reconcile-enabled:true}") boolean reconcileEnabled) {
         this.jdbc = jdbc;
+        this.locks = locks;
         this.tiers = tiers;
         this.registrations = registrations;
         this.outbox = outbox;
@@ -73,69 +71,61 @@ public class WaitlistService {
     public record JoinResult(Long id, String status, Long registrationId, Integer position) {
     }
 
-    /** Caller must hold the activity row lock and a transaction. */
-    public void lockActivity(Long id) {
-        if (id == null || jdbc.queryForList("SELECT id FROM activity WHERE id=? FOR UPDATE", id).isEmpty()) {
-            throw new IllegalStateException("活动不存在");
-        }
-    }
-
     public boolean hasWaitingActivity(Long activityId) {
         return jdbc.queryForObject(
-                "SELECT COUNT(*) FROM waitlist WHERE activity_id=? AND status=?",
-                Integer.class, activityId, WAITING) > 0;
+                "SELECT EXISTS (SELECT 1 FROM waitlist WHERE activity_id=? AND status=?)",
+                Boolean.class, activityId, WAITING);
     }
 
     public boolean hasWaitingUser(Long activityId, Long userId) {
         return jdbc.queryForObject(
-                "SELECT COUNT(*) FROM waitlist WHERE activity_id=? AND user_id=? AND status=?",
-                Integer.class, activityId, userId, WAITING) > 0;
+                "SELECT EXISTS (SELECT 1 FROM waitlist WHERE activity_id=? AND user_id=? AND active_guard=1)",
+                Boolean.class, activityId, userId);
     }
 
     public boolean hasWaitingTier(Long tierId) {
         return jdbc.queryForObject(
-                "SELECT COUNT(*) FROM waitlist WHERE ticket_tier_id=? AND status=?",
-                Integer.class, tierId, WAITING) > 0;
+                "SELECT EXISTS (SELECT 1 FROM waitlist WHERE ticket_tier_id=? AND status=?)",
+                Boolean.class, tierId, WAITING);
     }
 
-    @Transactional(isolation = Isolation.READ_COMMITTED)
     public JoinResult join(Long activityId, Long tierId) {
         Long userId = requireUser();
-        lockActivity(activityId);
+        Long id = tx.execute(status -> enqueue(activityId, tierId, userId));
+        return describe(id);
+    }
 
-        Map<String, Object> activity = jdbc.queryForMap("SELECT status FROM activity WHERE id=?", activityId);
-        if (((Number) activity.get("status")).intValue() != 1) {
-            throw new IllegalStateException("活动未开放");
-        }
+    private long enqueue(Long activityId, Long tierId, Long userId) {
+        var window = locks.shareActivity(activityId);
+        window.requireOpen();
 
-        TicketTier tier = tiers.selectById(tierId);
-        if (tier == null || !activityId.equals(tier.getActivityId())) {
+        TicketTier tier = tiers.lockById(activityId, tierId);
+        if (tier == null) {
             throw new IllegalArgumentException("票档不存在");
         }
+        locks.lockParticipant(activityId, userId);
 
-        int active = jdbc.queryForObject(
-                "SELECT COUNT(*) FROM registration WHERE activity_id=? AND user_id=? AND status=1",
-                Integer.class, activityId, userId);
-        if (active > 0) {
-            // 入队后立即被递补、但响应丢失时，重试按幂等返回已递补结果。
-            Integer promoted = jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM waitlist w JOIN registration r ON r.id=w.registration_id "
-                            + "WHERE w.activity_id=? AND w.user_id=? AND w.status=? AND r.status=1",
-                    Integer.class, activityId, userId, PROMOTED);
-            if (promoted > 0) {
-                return describe(activityId, userId);
+        if (registrations.hasActiveRegistration(activityId, userId)) {
+            // 响应丢失后重试时，返回关联当前有效报名的候补记录。
+            List<Long> promoted = jdbc.queryForList("""
+                    SELECT w.id FROM registration r JOIN waitlist w ON w.registration_id=r.id
+                    WHERE r.activity_id=? AND r.user_id=? AND r.active_guard=1 AND w.status=?
+                    ORDER BY w.id DESC LIMIT 1
+                    """, Long.class, activityId, userId, PROMOTED);
+            if (!promoted.isEmpty()) {
+                return promoted.getFirst();
             }
             throw new IllegalStateException("已有报名或候补");
         }
 
         List<Map<String, Object>> waiting = jdbc.queryForList(
-                "SELECT id,ticket_tier_id FROM waitlist WHERE activity_id=? AND user_id=? AND status=?",
-                activityId, userId, WAITING);
+                "SELECT id,ticket_tier_id FROM waitlist WHERE activity_id=? AND user_id=? AND active_guard=1",
+                activityId, userId);
         if (!waiting.isEmpty()) {
             long existingTier = ((Number) waiting.getFirst().get("ticket_tier_id")).longValue();
             if (existingTier == tierId.longValue()) {
                 // 同一票档重复提交按幂等处理，返回当前队内状态。
-                return describe(activityId, userId);
+                return ((Number) waiting.getFirst().get("id")).longValue();
             }
             throw new IllegalStateException("您已在其他票档候补");
         }
@@ -144,22 +134,32 @@ public class WaitlistService {
             throw new IllegalStateException("当前有空余名额，请直接报名");
         }
 
+        window.requireOpen();
         jdbc.update("INSERT INTO waitlist(activity_id,ticket_tier_id,user_id) VALUES(?,?,?)",
                 activityId, tierId, userId);
-        promote(activityId, tierId);
-        return describe(activityId, userId);
+        // 获取 ID 后再递补，同步模式可能会移除该用户的 WAITING 状态。
+        long id = jdbc.queryForObject("""
+                SELECT id FROM waitlist WHERE activity_id=? AND user_id=? AND active_guard=1
+                """, Long.class, activityId, userId);
+        if (!reconcileEnabled) {
+            promote(tier, window);
+        }
+        return id;
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void leave(Long id) {
         Long userId = requireUser();
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT activity_id FROM waitlist WHERE id=? AND user_id=?", id, userId);
+                "SELECT activity_id,ticket_tier_id FROM waitlist WHERE id=? AND user_id=?", id, userId);
         if (rows.isEmpty()) {
             throw new IllegalArgumentException("候补不存在");
         }
         Long activityId = ((Number) rows.getFirst().get("activity_id")).longValue();
-        lockActivity(activityId);
+        Long tierId = ((Number) rows.getFirst().get("ticket_tier_id")).longValue();
+        locks.shareActivity(activityId);
+        tiers.lockById(activityId, tierId);
+        locks.lockParticipant(activityId, userId);
 
         String status = jdbc.queryForObject(
                 "SELECT status FROM waitlist WHERE id=? AND user_id=?", String.class, id, userId);
@@ -199,39 +199,34 @@ public class WaitlistService {
                 WAITING, WAITING, userId);
     }
 
-    /**
-     * Caller holds the activity row lock and transaction. Promotes at most
-     * {@code maxPromotionsPerTx} waiters; the scheduled reconciler continues if
-     * capacity remains.
-     */
-    public int promote(Long activityId, Long tierId) {
-        Map<String, Object> activity = jdbc.queryForMap("SELECT status FROM activity WHERE id=?", activityId);
-        if (((Number) activity.get("status")).intValue() != 1) {
-            return 0;
+    /** The cancellation transaction already holds the activity and tier locks. */
+    public void promoteInlineIfReconciliationDisabled(TicketWriteLocks.RegistrationWindow window, Long tierId) {
+        if (!reconcileEnabled && window.isOpen()) {
+            promote(tiers.selectById(tierId), window);
         }
+    }
 
+    /** Caller holds the open activity and tier locks. */
+    private void promote(TicketTier tier, TicketWriteLocks.RegistrationWindow window) {
+        Long tierId = tier.getId();
+        Long activityId = tier.getActivityId();
+        int available = tier.getCapacity();
         int promoted = 0;
         int examined = 0;
         // 失效队首也计入检查上限，避免异常数据让单个事务无限扫描。
-        while (promoted < maxPromotionsPerTx && examined++ < maxPromotionsPerTx * 2) {
-            TicketTier tier = tiers.selectById(tierId);
-            if (tier == null || tier.getCapacity() == null || tier.getCapacity() <= 0) {
-                return promoted;
-            }
-
+        while (promoted < available && promoted < maxPromotionsPerTx && examined++ < 2L * maxPromotionsPerTx) {
             List<Map<String, Object>> queue = jdbc.queryForList(
                     "SELECT id,user_id FROM waitlist WHERE ticket_tier_id=? AND status=? ORDER BY id LIMIT 1",
                     tierId, WAITING);
             if (queue.isEmpty()) {
-                return promoted;
+                return;
             }
             long waitlistId = ((Number) queue.getFirst().get("id")).longValue();
             long userId = ((Number) queue.getFirst().get("user_id")).longValue();
 
-            int active = jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM registration WHERE activity_id=? AND user_id=? AND status=1",
-                    Integer.class, activityId, userId);
-            if (active > 0) {
+            locks.lockParticipant(activityId, userId);
+            if (!window.isOpen()) return;
+            if (registrations.hasActiveRegistration(activityId, userId)) {
                 jdbc.update("UPDATE waitlist SET status=? WHERE id=? AND status=?", INVALID, waitlistId, WAITING);
                 continue;
             }
@@ -266,55 +261,67 @@ public class WaitlistService {
                     detail.getEventStart() == null ? "" : detail.getEventStart().toString(), 1));
             promoted++;
         }
-        return promoted;
     }
 
     /**
-     * 续跑未完成的递补。取消事务和活动重开都可能留下“有容量、有候补”的状态；
-     * 定时扫描按活动加锁，重复执行安全。
+     * 空余名额和候补均已持久化，服务重启或一批递补回滚后，后续扫描会重新发现它们。
+     * 只跳过正在处理的票档，票档内始终从队首兑现。
      */
     @Scheduled(fixedDelayString = "${app.waitlist.reconcile-ms:2000}")
     public void reconcile() {
         if (!reconcileEnabled) {
             return;
         }
-        List<Map<String, Object>> candidates = jdbc.queryForList(
-                "SELECT t.activity_id,t.id AS ticket_tier_id "
-                        + "FROM ticket_tier t JOIN activity a ON a.id=t.activity_id "
-                        + "WHERE t.capacity>0 AND a.status=1 AND EXISTS ("
-                        + "  SELECT 1 FROM waitlist w WHERE w.ticket_tier_id=t.id AND w.status=?"
-                        + ") ORDER BY t.id LIMIT " + reconcileBatch,
-                WAITING);
-        for (Map<String, Object> row : candidates) {
-            Long activityId = ((Number) row.get("activity_id")).longValue();
-            Long tierId = ((Number) row.get("ticket_tier_id")).longValue();
+        // 从上次扫描的位置继续，让批次即使遇到繁忙票档也能推进。
+        long cursor = lastScannedTierId;
+        var candidates = promotionCandidatesAfter(cursor);
+        if (candidates.isEmpty() && cursor != 0) {
+            lastScannedTierId = 0;
+            candidates = promotionCandidatesAfter(0);
+        }
+        for (var candidate : candidates) {
+            lastScannedTierId = candidate.tierId();
             try {
                 tx.executeWithoutResult(status -> {
-                    lockActivity(activityId);
-                    promote(activityId, tierId);
+                    locks.tryShareOpenActivity(candidate.activityId()).ifPresent(window -> {
+                        TicketTier tier = tiers.tryLockAvailable(candidate.activityId(), candidate.tierId());
+                        if (tier != null) {
+                            promote(tier, window);
+                        }
+                    });
                 });
             } catch (RuntimeException e) {
-                log.warn("waitlist reconcile failed activity={} tier={}", activityId, tierId, e);
+                log.warn("waitlist reconcile failed activity={} tier={}", candidate.activityId(), candidate.tierId(), e);
             }
         }
     }
 
-    private JoinResult describe(Long activityId, Long userId) {
-        Map<String, Object> row = jdbc.queryForMap(
-                "SELECT id,status,registration_id,ticket_tier_id FROM waitlist "
-                        + "WHERE activity_id=? AND user_id=? ORDER BY id DESC LIMIT 1",
-                activityId, userId);
-        long id = ((Number) row.get("id")).longValue();
-        String status = (String) row.get("status");
-        Long registrationId = row.get("registration_id") == null
-                ? null : ((Number) row.get("registration_id")).longValue();
-        Integer position = null;
-        if (WAITING.equals(status)) {
-            position = jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM waitlist WHERE ticket_tier_id=? AND status=? AND id<=?",
-                    Integer.class, row.get("ticket_tier_id"), WAITING, id);
-        }
-        return new JoinResult(id, status, registrationId, position);
+    private record PromotionCandidate(long activityId, long tierId) {
+    }
+
+    private List<PromotionCandidate> promotionCandidatesAfter(long tierId) {
+        var now = ActivityPhase.campusNow();
+        return jdbc.query("""
+                SELECT t.activity_id,t.id
+                FROM ticket_tier t JOIN activity a ON a.id=t.activity_id
+                WHERE t.id>? AND t.capacity>0 AND a.status=1 AND a.registration_start<=? AND a.event_start>? AND EXISTS (
+                    SELECT 1 FROM waitlist w WHERE w.ticket_tier_id=t.id AND w.status=?
+                ) ORDER BY t.id LIMIT ?
+                """, (rs, i) -> new PromotionCandidate(rs.getLong("activity_id"), rs.getLong("id")),
+                tierId, now, now, WAITING, reconcileBatch);
+    }
+
+    private JoinResult describe(Long id) {
+        // 近似排位的计数可能扫描长队列，放在入队事务提交后。
+        return jdbc.queryForObject("""
+                SELECT w.id,w.status,w.registration_id,CASE WHEN w.status=? THEN (
+                    SELECT COUNT(*) FROM waitlist q
+                    WHERE q.ticket_tier_id=w.ticket_tier_id AND q.status=? AND q.id<=w.id
+                ) END AS queue_position
+                FROM waitlist w WHERE w.id=?
+                """, (rs, i) -> new JoinResult(rs.getLong("id"), rs.getString("status"),
+                rs.getObject("registration_id", Long.class), rs.getObject("queue_position", Integer.class)),
+                WAITING, WAITING, id);
     }
 
     private Long requireUser() {

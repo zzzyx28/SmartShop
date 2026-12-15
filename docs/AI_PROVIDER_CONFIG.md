@@ -38,6 +38,24 @@ AGENT_PLANNING_MODE=dynamic
 
 需要给新 Agent 单独配置网关时，可在服务环境提供 Spring 属性 `app.agent.base-url`、`app.agent.api-key`（环境变量形式为 `APP_AGENT_BASE_URL`、`APP_AGENT_API_KEY`）。默认复用现有 base URL 和相应供应商密钥。密钥不出现在运行轨迹或评测报告里。
 
+### DeepSeek Flash 本地演示
+
+在本地 `.env` 设置以下变量，并用自己的 DeepSeek 密钥填写 `OPENAI_COMPATIBLE_API_KEY`。
+
+```dotenv
+AI_PROFILES=demo,stub-embeddings
+AI_PROVIDER=deepseek
+DASHSCOPE_ENABLED=false
+OPENAI_ENABLED=true
+OPENAI_EMBEDDING_ENABLED=false
+AI_BASE_URL=https://api.deepseek.com
+AI_CHAT_MODEL=deepseek-flash
+AI_EMBEDDING_MODEL=stub-8d
+AGENT_PLANNING_MODE=dynamic
+```
+
+校园助手的多 Agent 链路使用真实 DeepSeek 聊天模型。该链路使用非思考模式，兼容现有 Spring AI 的多轮工具消息。`stub-embeddings` 仅为本地知识库保留演示向量。语义检索需要单独配置 embedding 模型和对应维度的索引。
+
 ## 本地替身
 
 默认 `AI_PROFILES=demo,stub` 使用 `StubSupervisor` 与 `StubAgentWorker`。它们验证接口、事件、业务读取和页面交互，结果明确带替身标记，不模拟真实模型的语义规划质量。切换真实模型必须移除 `stub`。

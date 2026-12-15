@@ -37,6 +37,8 @@ public class ActivityDto {
 
     private Integer status;
 
+    private ActivityPhase phase;
+
     private LocalDateTime createdAt;
 
     private LocalDateTime updatedAt;

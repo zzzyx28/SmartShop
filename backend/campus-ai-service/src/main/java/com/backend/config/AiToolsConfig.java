@@ -54,6 +54,15 @@ public class AiToolsConfig {
             @JsonPropertyDescription("活动日期 yyyy-MM-dd") String date) {
     }
 
+    public record ActivityHistoryRequest(
+            @JsonPropertyDescription("时间范围。PAST_YEAR=近一年，PAST_MONTH=近一个月，THIS_YEAR=今年；显式日期使用 CUSTOM")
+            AiService.ActivityPeriod period,
+            @JsonPropertyDescription("CUSTOM 时填写开始日期 yyyy-MM-dd，包含当天；相对范围省略此字段") String startDate,
+            @JsonPropertyDescription("CUSTOM 时填写结束日期 yyyy-MM-dd，包含当天；相对范围省略此字段") String endDate,
+            @JsonPropertyDescription("页码，从 1 开始，省略为 1；每页最多 10 条") Integer page,
+            @JsonPropertyDescription("可选活动类型，如讲座，未指定时省略") String activityType,
+            @JsonPropertyDescription("可选地点关键词，未指定时省略") String venue) {}
+
     public record ActivitiesByClubRequest(
             @JsonPropertyDescription("主办社团名称，如：计算机协会") String clubName) {
     }
@@ -75,7 +84,7 @@ public class AiToolsConfig {
     }
 
     @Bean
-    @Description("列出即将开放报名或即将开始的活动。用于「最近有什么活动」「还能报什么」等未指定类型的问法。")
+    @Description("列出尚未开始且允许按时间开放报名的活动。phase=OPEN 表示正处于报名期，SCHEDULED 表示报名未开始。")
     public Function<ListUpcomingActivitiesRequest, String> listUpcomingActivities() {
         return request -> {
             try {
@@ -170,6 +179,23 @@ public class AiToolsConfig {
                 return AiToolJson.ok("共 " + activities.size() + " 个活动", activities);
             } catch (Exception e) {
                 return AiToolJson.fail(e.getMessage() != null ? e.getMessage() : "搜索无结果");
+            }
+        };
+    }
+
+    @Bean
+    @Description("按活动开始日期查区间内的活动，包括关闭报名的活动。用于近一年、近一个月、今年或指定日期区间。返回日期范围、总数和当前页摘要。")
+    public Function<ActivityHistoryRequest, String> searchActivityHistory() {
+        return request -> {
+            try {
+                var result = aiService.searchActivityHistory(request.period(), request.startDate(), request.endDate(),
+                        request.page(), request.activityType(), request.venue());
+                return AiToolJson.ok("%s 至 %s 共 %d 场活动，本页 %d 场".formatted(
+                        result.startDate(), result.endDate(), result.total(), result.activities().size()), result);
+            } catch (IllegalArgumentException invalid) {
+                return AiToolJson.fail(invalid.getMessage());
+            } catch (Exception unavailable) {
+                return AiToolJson.fail("活动服务暂时无法返回日期区间查询结果");
             }
         };
     }

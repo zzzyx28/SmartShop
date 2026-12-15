@@ -1,13 +1,25 @@
 <script setup>
-import { ref, reactive, computed, onMounted } from 'vue';
-import { useRouter } from 'vue-router';
-import { ElMessage } from 'element-plus';
-import { userApi, registrationApi, conversationApi, activityApi } from '@/api';
+import { ref, reactive, computed, onMounted, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import { ElMessage, ElMessageBox } from 'element-plus';
+import { userApi, registrationApi, conversationApi } from '@/api';
 import { getCurrentUser, isLoggedIn, logout } from '@/utils/auth';
 import { getMemberLevelName } from '@/utils/jwt';
+import HeaderNav from '@/components/common/HeaderNav.vue';
+import { Refresh, Ticket } from '@element-plus/icons-vue';
 
 const router = useRouter();
-const activeTab = ref('info'); // 默认显示个人信息标签页
+const route = useRoute();
+const activeTab = ref('info');
+const profileTabs = ['registrations', 'waitlist', 'conversations'];
+const student = getCurrentUser()?.role === 'user';
+watch(() => route.query.tab, tab => {
+  activeTab.value = student && profileTabs.includes(tab) ? tab : 'info';
+}, { immediate: true });
+
+function changeTab(tab) {
+  router.replace({ query: { ...route.query, tab: tab === 'info' ? undefined : tab } });
+}
 const loading = ref(false);
 const passwordLoading = ref(false);
 
@@ -111,27 +123,102 @@ const passwordRules = {
 // 报名数据
 const registrations = ref([]);
 const waitlist = ref([]);
-const activities = ref([]);
-const selectedActivity = ref(null);
-const selectedTier = ref(null);
-const availableTiers = computed(() => activities.value.find(a => a.id === selectedActivity.value)?.tierList || []);
+const waitlistLoading = ref(false);
+const waitlistError = ref('');
+const waitlistAction = ref(null);
+const cancelling = ref(null);
+const cancelKeys = new Map();
+const queueStates = { WAITING: '候补中', PROMOTED: '已递补', CANCELLED: '已退出', INVALID: '已失效' };
+
 async function refreshWaitlist() {
+  if (waitlistLoading.value) return;
+  waitlistLoading.value = true;
+  waitlistError.value = '';
   try {
-    const [w, a] = await Promise.all([registrationApi.listMyWaitlist(), activityApi.listActivities()]);
-    if (w.code !== 200 || a.code !== 200) throw new Error(w.msg || a.msg || '加载失败');
-    waitlist.value = w.data || []; activities.value = (a.data || []).filter(item => item.status === 1);
-  } catch (e) { ElMessage.error(e.message || '加载候补失败'); }
+    const response = await registrationApi.listMyWaitlist();
+    waitlist.value = response.data || [];
+  } catch (error) {
+    waitlistError.value = error.message || '暂时无法获取候补进度。';
+  } finally {
+    waitlistLoading.value = false;
+  }
 }
-async function joinQueue() {
-  if (!selectedActivity.value || !selectedTier.value) return ElMessage.warning('请选择活动和票档');
-  try { const r = await registrationApi.joinWaitlist(selectedActivity.value, selectedTier.value); if (r.code !== 200) throw new Error(r.msg || '加入失败'); ElMessage.success(r.msg || '已加入候补'); await refreshWaitlist(); }
-  catch (e) { ElMessage.error(e.message || '加入候补失败'); }
-}
+
 async function leaveQueue(id) {
-  try { const r = await registrationApi.cancelWaitlist(id); if (r.code !== 200) throw new Error(r.msg || '退出失败'); ElMessage.success(r.msg || '已退出候补'); await refreshWaitlist(); }
-  catch (e) { ElMessage.error(e.message || '退出候补失败'); }
+  if (waitlistAction.value) return;
+  waitlistAction.value = id;
+  try {
+    await registrationApi.cancelWaitlist(id);
+    ElMessage.success('已退出候补');
+    await refreshWaitlist();
+  } catch (error) {
+    ElMessage.error(error.message || '退出候补失败。');
+    await refreshWaitlist();
+  } finally {
+    waitlistAction.value = null;
+  }
+}
+
+async function loadRegistrations() {
+  const response = await registrationApi.listRegistrationsWithDetail(userInfo.id);
+  registrations.value = response.data || [];
+}
+
+async function cancelBooking(entry) {
+  if (cancelling.value) return;
+  cancelling.value = entry.id;
+  try {
+    await ElMessageBox.confirm(`确定取消「${entry.activity?.title || `报名 #${entry.id}`}」？`, '取消报名', { confirmButtonText: '取消报名', cancelButtonText: '保留报名' });
+  } catch {
+    cancelling.value = null;
+    return;
+  }
+  const key = cancelKeys.get(entry.id) || globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+  cancelKeys.set(entry.id, key);
+  let cancelled = false;
+  try {
+    await registrationApi.cancelRegistration(entry.id, key);
+    cancelled = true;
+  } catch (error) {
+    const status = error.cause?.response?.status;
+    if (error.cause && (!status || status === 408 || status >= 500)) {
+      const receipt = await registrationApi.getRegistrationOperation(key).catch(() => null);
+      cancelled = Boolean(receipt?.data?.cancelled);
+      if (!cancelled) ElMessage.error('暂时无法确认取消结果，重试会沿用同一提交编号。');
+    } else {
+      cancelKeys.delete(entry.id);
+      ElMessage.error(error.message || '无法取消报名。');
+    }
+  } finally {
+    cancelling.value = null;
+  }
+  if (cancelled) {
+    cancelKeys.delete(entry.id);
+    entry.status = 2;
+    detailDialogVisible.value = false;
+    ElMessage.success('报名已取消');
+  }
 }
 const conversations = ref([]);
+const historyError = ref('');
+async function loadConversations(userId) {
+  historyError.value = '';
+  try {
+    const response = await conversationApi.listConversationsByUserId(userId);
+    conversations.value = response.data || [];
+  } catch {
+    try {
+      const response = await conversationApi.listConversationContents(userId);
+      conversations.value = (response.data || []).map(item => ({
+        ...item,
+        lastMessage: item.messages?.at(-1)?.text,
+        updatedAt: item.messages?.at(-1)?.timestamp
+      }));
+    } catch (error) {
+      historyError.value = error.message || '暂时无法读取会话记录。';
+    }
+  }
+}
 const detailDialogVisible = ref(false);
 const detailLoading = ref(false);
 
@@ -214,22 +301,11 @@ const getUserData = async () => {
     
     // 如果是普通用户，获取报名和会话数据
     if (isNormalUser.value) {
-      // 获取报名数据
-      const regResponse = await registrationApi.listRegistrationsWithDetail(currentUser.id);
-      if (regResponse && regResponse.code === 200) {
-        registrations.value = (regResponse.data || []).map((reg) => ({
-          ...reg,
-          statusText: reg.status === 1 ? '已报名' : reg.status === 2 ? '已取消' : reg.status === 3 ? '已参加' : '未知'
-        }));
-      }
-      
-      // 获取会话数据
-      const conversationResponse = await conversationApi.listConversationsByUserId(currentUser.id);
-      if (conversationResponse && conversationResponse.code === 200) {
-        conversations.value = conversationResponse.data || [];
-      } else {
-        console.error('获取会话数据失败:', conversationResponse);
-      }
+      await loadRegistrations();
+
+      // Keep booking records available when the separate conversation service is unavailable.
+      void loadConversations(currentUser.id);
+
     }
   } catch (error) {
     console.error('获取用户数据失败:', error);
@@ -444,11 +520,6 @@ const viewConversationDetail = async (conversation) => {
   }
 };
 
-// 返回上一页
-const goBack = () => {
-  router.back();
-};
-
 // 格式化日期时间
 const formatDateTime = (dateTimeStr) => {
   if (!dateTimeStr) return '未知';
@@ -499,27 +570,21 @@ const getStatusType = (status) => {
 // 组件挂载时获取用户数据
 onMounted(() => {
   getUserData();
-  refreshWaitlist();
+  if (student) refreshWaitlist();
 });
 </script>
 
 <template>
   <div class="profile-container">
-    <!-- 顶部导航栏 -->
-    <header class="header">
-      <div class="back-button" @click="goBack">
-        <el-icon><ArrowLeft /></el-icon>
-        <span>返回</span>
-      </div>
-      <div class="page-title">个人中心</div>
-      <div class="placeholder"></div>
-    </header>
-    
-    <!-- 个人资料卡片 -->
-    <div class="profile-content">
+    <HeaderNav />
+    <main class="cc-shell profile-content">
+      <header class="cc-page-heading">
+        <h1>{{ activeTab === 'registrations' || activeTab === 'waitlist' ? '我的活动' : '个人中心' }}</h1>
+        <p v-if="student">在这里查看报名、候补进度和历史咨询。</p>
+      </header>
       <el-card class="profile-card" v-loading="loading">
-        <div class="profile-header">
-          <el-avatar :size="80" icon="User" />
+        <div v-if="activeTab === 'info'" class="profile-header">
+          <el-avatar :size="60" icon="User" />
           <div class="profile-title">
             <h2>{{ userInfo.username }}</h2>
             <div class="user-tags">
@@ -536,10 +601,10 @@ onMounted(() => {
           </div>
         </div>
         
-        <el-divider />
+        <el-divider v-if="activeTab === 'info'" />
         
         <!-- 标签页切换 -->
-        <el-tabs v-model="activeTab" class="profile-tabs">
+        <el-tabs v-model="activeTab" class="profile-tabs" @tab-change="changeTab">
           <!-- 个人信息标签页 - 所有用户都有 -->
           <el-tab-pane label="个人信息" name="info">
             <div class="profile-data-container">
@@ -654,56 +719,53 @@ onMounted(() => {
           </el-tab-pane>
           
           <el-tab-pane label="我的报名" name="registrations" v-if="isNormalUser">
-            <div class="registrations-container">
-              <el-table :data="registrations" style="width: 100%">
-                <el-table-column prop="id" label="报名号" min-width="120" />
-                <el-table-column prop="activityId" label="活动ID" min-width="120" />
-                <el-table-column prop="statusText" label="状态" min-width="120">
-                  <template #default="scope">
-                    <el-tag :type="getStatusType(scope.row.status)">{{ scope.row.statusText }}</el-tag>
-                  </template>
-                </el-table-column>
-                <el-table-column prop="createdAt" label="报名时间" min-width="180" />
-                <el-table-column label="操作" min-width="120" fixed="right">
-                  <template #default="scope">
-                    <el-button size="small" @click="viewRegistrationDetail(scope.row.id)">查看详情</el-button>
-                  </template>
-                </el-table-column>
-              </el-table>
+            <div class="record-heading"><p>查看活动时间、报名状态和票档详情。</p><el-button :icon="Refresh" @click="loadRegistrations().catch(error => ElMessage.error(error.message))">刷新</el-button></div>
+            <div v-if="!registrations.length && !loading" class="records-empty">
+              <strong>暂无报名记录</strong><RouterLink to="/user">浏览活动 <span aria-hidden="true">→</span></RouterLink>
             </div>
+            <ul v-else class="record-list">
+              <li v-for="entry in registrations" :key="entry.id" class="record-row">
+                <span class="record-icon"><el-icon><Ticket /></el-icon></span>
+                <div class="record-copy">
+                  <strong>{{ entry.activity?.title || `活动 #${entry.activityId}` }}</strong>
+                  <small>报名 #{{ entry.id }}<template v-if="entry.activity?.eventStart"> · {{ formatDateTime(entry.activity.eventStart) }}</template></small>
+                </div>
+                <el-tag :type="getStatusType(entry.status)">{{ getStatusName(entry.status) }}</el-tag>
+                <div class="record-actions"><el-button size="small" @click="viewRegistrationDetail(entry.id)">详情</el-button><el-button v-if="entry.status === 1" size="small" text type="danger" :loading="cancelling === entry.id" @click="cancelBooking(entry)">取消报名</el-button></div>
+              </li>
+            </ul>
           </el-tab-pane>
-          
+
           <el-tab-pane label="我的候补" name="waitlist" v-if="isNormalUser">
-            <p>活动满员后可加入候补；名额释放时按入队顺序自动递补。排位为查询时近似值，并发期间可能变化。</p>
-            <el-select v-model="selectedActivity" placeholder="选择活动" @change="selectedTier = null">
-              <el-option v-for="a in activities" :key="a.id" :label="a.title" :value="a.id" />
-            </el-select>
-            <el-select v-model="selectedTier" placeholder="选择票档">
-              <el-option v-for="t in availableTiers" :key="t.id" :label="`${t.tierName}（剩余 ${t.capacity}）`" :value="t.id" />
-            </el-select>
-            <el-button type="primary" @click="joinQueue">加入候补</el-button>
-            <el-button @click="refreshWaitlist">刷新</el-button>
-            <el-table :data="waitlist">
-              <el-table-column prop="title" label="活动" />
-              <el-table-column prop="tier_name" label="票档" />
-              <el-table-column label="状态"><template #default="scope">{{ { WAITING: '候补中', PROMOTED: '已递补', CANCELLED: '已退出', INVALID: '已失效' }[scope.row.status] }}</template></el-table-column>
-              <el-table-column label="排位"><template #default="scope"><span v-if="scope.row.status === 'WAITING' && scope.row.position">第 {{ scope.row.position }} 位</span><span v-else>—</span></template></el-table-column>
-              <el-table-column label="操作"><template #default="scope"><el-button v-if="scope.row.status === 'WAITING'" @click="leaveQueue(scope.row.id)">退出候补</el-button></template></el-table-column>
-            </el-table>
+            <div class="record-heading"><p>名额释放后，同一票档按入队顺序自动递补。排位为近似值。</p><el-button :icon="Refresh" :loading="waitlistLoading" @click="refreshWaitlist">刷新</el-button></div>
+            <p v-if="waitlistError" class="queue-error" role="alert">{{ waitlistError }}</p>
+            <div v-else-if="!waitlist.length && !waitlistLoading" class="records-empty">
+              <strong>暂无候补记录</strong><RouterLink to="/user">浏览活动 <span aria-hidden="true">→</span></RouterLink>
+            </div>
+            <ul v-if="waitlist.length" class="record-list" :aria-busy="waitlistLoading">
+              <li v-for="entry in waitlist" :key="entry.id" class="record-row">
+                <span class="record-icon"><el-icon><Ticket /></el-icon></span>
+                <div class="record-copy"><strong>{{ entry.title }}</strong><small>{{ entry.tier_name }}<template v-if="entry.status === 'WAITING' && entry.position"> · 约第 {{ entry.position }} 位</template></small></div>
+                <el-tag :type="entry.status === 'WAITING' ? 'warning' : entry.status === 'PROMOTED' ? 'success' : 'info'">{{ queueStates[entry.status] || entry.status }}</el-tag>
+                <div class="record-actions">
+                  <el-button v-if="entry.status === 'WAITING'" size="small" :loading="waitlistAction === entry.id" @click="leaveQueue(entry.id)">退出候补</el-button>
+                  <el-button v-if="entry.status === 'PROMOTED' && entry.registration_id" size="small" @click="viewRegistrationDetail(entry.registration_id)">查看报名</el-button>
+                </div>
+              </li>
+            </ul>
           </el-tab-pane>
 
           <!-- 历史会话标签页 - 只有普通用户才有 -->
           <el-tab-pane label="历史会话" name="conversations" v-if="isNormalUser">
             <div class="conversations-container">
-              <el-table :data="conversations" style="width: 100%">
+              <p v-if="historyError" class="queue-error" role="alert">{{ historyError }}</p>
+              <el-table v-else :data="conversations" style="width: 100%">
                 <el-table-column prop="serviceUserName" label="社团助手" min-width="120" />
                 <el-table-column prop="lastMessage" label="最后消息" min-width="200" show-overflow-tooltip />
                 <el-table-column prop="updatedAt" label="时间" min-width="160" />
                 <el-table-column prop="status" label="状态" min-width="120">
                   <template #default="scope">
-                    <el-tag type="info">{{ scope.row.status === 0 ? '进行中' : 
-                                          scope.row.status === 1 ? '已结束' :
-                                          scope.row.status === 2 ? '已转接' : '未知' }}</el-tag>
+                    <el-tag type="info">{{ { 1: '进行中', 2: '已转接', 3: '已结束' }[scope.row.status] || '—' }}</el-tag>
                   </template>
                 </el-table-column>
                 <el-table-column label="操作" min-width="120" fixed="right">
@@ -716,7 +778,7 @@ onMounted(() => {
           </el-tab-pane>
         </el-tabs>
       </el-card>
-    </div>
+    </main>
     
     <!-- 修改密码对话框 -->
     <el-dialog
@@ -836,66 +898,23 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.profile-container {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  width: 100%;
-  background: var(--cc-paper);
-  background-image:
-    radial-gradient(ellipse 70% 50% at 50% 0%, rgba(200, 75, 49, 0.06), transparent 55%);
-  box-sizing: border-box;
-  position: absolute;
-  inset: 0;
-}
-
-.header {
-  height: var(--cc-header-h, 60px);
-  background: var(--cc-surface);
-  color: var(--cc-ink);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 1.5rem;
-  border-bottom: 1px solid var(--cc-border);
-  box-shadow: var(--sa-shadow-sm);
-  width: 100%;
-  flex-shrink: 0;
-}
-
-.back-button:hover {
-  background-color: var(--cc-paper);
-}
-
-.page-title {
-  font-family: var(--sa-font-heading);
-  font-size: 1.125rem;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  color: var(--cc-ink);
-}
-
-.placeholder {
-  width: 72px;
-}
-
-.profile-content {
-  flex: 1;
-  display: flex;
-  justify-content: center;
-  align-items: flex-start;
-  padding: 40px 20px;
-  width: 100%;
-  box-sizing: border-box;
-  overflow: auto;
-}
-
-.profile-card {
-  width: 100%;
-  max-width: 900px;
-  border-radius: var(--sa-radius-lg, 16px) !important;
-  box-shadow: var(--sa-shadow-card, 0 4px 24px rgba(30, 58, 138, 0.07)) !important;
-  border: 1px solid var(--sa-border, #e2e8f0) !important;
+.profile-container { display: flex; flex-direction: column; background: var(--cc-paper); }
+.profile-content { flex: 1; overflow: auto; max-width: 1100px; padding-bottom: 32px; }
+.profile-card { width: 100%; }
+.record-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 13px; color: var(--cc-muted); font-size: 13px; }
+.record-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+.record-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto 145px; align-items: center; gap: 12px; padding: 10px; border: 1px solid var(--cc-border); border-radius: 8px; }
+.record-icon { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 8px; background: var(--cc-accent-soft); color: var(--cc-accent); }
+.record-copy { display: grid; overflow-wrap: anywhere; }
+.record-copy small { color: var(--cc-muted); }
+.record-actions { display: flex; justify-content: end; }
+.records-empty { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 14px; padding: 15px 0; }
+.queue-error { color: #a12139; }
+@media (max-width: 610px) {
+  .profile-card :deep(.el-card__body) { padding: 12px; }
+  .record-row { grid-template-columns: auto minmax(0, 1fr) auto; gap: 7px; }
+  .record-actions { grid-column: 2 / -1; }
+  .record-icon { width: 28px; height: 28px; }
 }
 
 .profile-header {
@@ -986,9 +1005,6 @@ onMounted(() => {
   white-space: nowrap;
 }
 
-.profile-tabs {
-  margin-top: 20px;
-}
 
 .profile-data-container {
   min-height: 240px;

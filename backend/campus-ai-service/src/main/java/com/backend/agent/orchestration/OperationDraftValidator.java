@@ -28,6 +28,9 @@ public class OperationDraftValidator {
                     boolean codeMatches = draft.activityCode() != null && draft.activityCode().equals(row.path("activityCode").asText());
                     if ((!idMatches && !codeMatches) || (draft.activityId() != null && !idMatches)
                             || (draft.activityCode() != null && !codeMatches)) continue;
+                    if (row.path("phase").isTextual() && !"OPEN".equals(row.path("phase").asText())) {
+                        throw new IllegalArgumentException("活动当前不在报名时间内，请查看开放时间或选择其他活动");
+                    }
                     String tier = draft.tierName();
                     List<JsonNode> tiers = iterable(row.path("tierList"));
                     if (!tiers.isEmpty()) {

@@ -222,6 +222,7 @@ services:
       DASHSCOPE_API_KEY: "${DASHSCOPE_API_KEY:-dummy}"
       DASHSCOPE_ENABLED: "${DASHSCOPE_ENABLED:-false}"
       OPENAI_ENABLED: "${OPENAI_ENABLED:-false}"
+      OPENAI_EMBEDDING_ENABLED: "${OPENAI_EMBEDDING_ENABLED:-${OPENAI_ENABLED:-false}}"
       OPENAI_COMPATIBLE_API_KEY: "${OPENAI_COMPATIBLE_API_KEY:-dummy}"
       AI_BASE_URL: "${AI_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode}"
       AI_CHAT_MODEL: "${AI_CHAT_MODEL:-qwen-plus}"
@@ -288,6 +289,8 @@ services:
   frontend:
     build:
       context: "./frontend"
+      args:
+        VITE_ENABLE_DEMO_LOGIN: "${VITE_ENABLE_DEMO_LOGIN:-true}"
     ports:
       - "127.0.0.1:8088:80"
     depends_on:

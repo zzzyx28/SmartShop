@@ -362,7 +362,7 @@ public class AgentOrchestrationService {
             Set<String> fingerprints = new HashSet<>(); run.getTasks().forEach(t -> fingerprints.add(fingerprint(t.getRole(), t.getObjective(), t.getDependsOn())));
             for (var task : decision.tasks()) {
                 if (task.agent() == null || !Set.of(AgentRole.ACTIVITY_RESEARCHER, AgentRole.REGISTRATION_SPECIALIST, AgentRole.POLICY_ANALYST).contains(task.agent())
-                        || !StringUtils.hasText(task.objective()) || task.objective().length() > 1000 || task.contextTaskIds() == null
+                        || !StringUtils.hasText(task.objective()) || task.objective().length() > 1000
                         || !available.containsAll(task.contextTaskIds())) throw new IllegalArgumentException("角色、子任务或上下文引用无效");
                 if (!fingerprints.add(fingerprint(task.agent(), task.objective(), task.contextTaskIds())))
                     throw new IllegalArgumentException("检测到重复委派，请改变查询目标或结束任务");

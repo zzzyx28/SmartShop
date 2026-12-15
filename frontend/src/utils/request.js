@@ -32,7 +32,7 @@ service.interceptors.response.use(
       if (res.code === 401 && res.msg !== '旧密码错误') {
         redirectToLogin();
       }
-      return Promise.reject(new Error(res.msg || '请求失败'));
+      return Promise.reject(Object.assign(new Error(res.msg || '请求失败'), { code: res.code }));
     }
     return res;
   },
@@ -62,7 +62,7 @@ service.interceptors.response.use(
           message = `请求失败: ${error.response.status}`;
       }
     }
-    return Promise.reject(new Error(message));
+    return Promise.reject(new Error(message, { cause: error }));
   }
 );
 

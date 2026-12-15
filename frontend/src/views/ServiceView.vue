@@ -9,7 +9,6 @@ import { conversationApi, registrationApi, userApi } from '@/api';
 import { parseJwt } from '@/utils/jwt';
 
 const router = useRouter();
-const username = ref('社团助手');
 const currentChat = ref(null);
 const chatMessages = ref([]);
 const loading = ref(false);
@@ -49,7 +48,7 @@ const detailDialogVisible = ref(false);
 const detailLoading = ref(false);
 
 // 当前客户ID
-const currentCustomerId = computed(() => currentChat.value?.userId || null);
+const currentCustomerId = computed(() => currentChat.value?.id || null);
 
 // 初始化数据
 const initData = async () => {
@@ -65,7 +64,6 @@ const initData = async () => {
     }
 
     const userData = parseJwt(token);
-    username.value = userData.username;
     serviceUserId.value = userData.userId;
 
     // 加载客服的会话列表 - 使用listAllConversationsByServiceUserId函数
@@ -83,9 +81,7 @@ const initData = async () => {
         lastMessage: conv.lastMessage,
         time: new Date(conv.updatedAt).toLocaleTimeString(),
         conversationUuid: conv.conversationUuid,
-        status: conv.status === 0 ? '进行中' :
-          conv.status === 1 ? '已结束' :
-            conv.status === 2 ? '已转人工' : '未知'
+        status: { 1: '进行中', 2: '已转人工', 3: '已关闭' }[conv.status] || '未知'
       }));
     } else {
       ElMessage.warning(conversationsResponse.message || '没有获取到会话数据');
@@ -135,6 +131,7 @@ const startPolling = (customer) => {
 const selectCustomer = async (customer) => {
   try {
     loading.value = true;
+    stopPolling();
     currentChat.value = customer;
 
     // 重置未读消息
@@ -426,10 +423,12 @@ onUnmounted(stopPolling);
 <template>
   <div class="service-container">
     <!-- 使用通用顶部导航栏组件 -->
-    <HeaderNav :username="username" />
+    <HeaderNav />
 
     <!-- 主要内容区域 -->
-    <main class="main-content">
+    <main class="cc-shell service-main">
+      <header class="cc-page-heading service-heading"><h1>社团工作台</h1><p>处理转接会话，查看学生报名。</p></header>
+      <div class="service-grid">
       <!-- 左侧区域：会话列表和聊天区域 -->
       <div class="left-section">
         <!-- 会话列表 -->
@@ -466,12 +465,11 @@ onUnmounted(stopPolling);
               user-type="service"
               :disabled="currentChat.status === '已关闭'"
               @send="handleSendMessage"
-              @closeConversation="handleCloseConversation"
             />
           </div>
 
           <div v-if="!currentChat" class="no-chat">
-            <el-empty description="请选择一个客户开始聊天" />
+            <p>从左侧选择一个会话开始回复。</p>
           </div>
         </div>
       </div>
@@ -497,9 +495,7 @@ onUnmounted(stopPolling);
               </el-descriptions-item>
             </el-descriptions>
           </div>
-          <div v-else class="empty-info">
-            <el-empty description="请选择一个客户查看详情" />
-          </div>
+          <p v-else class="empty-info">选择会话后查看学生资料。</p>
         </div>
 
         <!-- 报名管理区域 -->
@@ -532,10 +528,9 @@ onUnmounted(stopPolling);
               <el-empty description="暂无报名数据" />
             </div>
           </div>
-          <div v-else class="empty-info">
-            <el-empty description="请选择一个客户查看报名" />
-          </div>
+          <p v-else class="empty-info">选择会话后查看报名记录。</p>
         </div>
+      </div>
       </div>
     </main>
 
@@ -572,158 +567,34 @@ onUnmounted(stopPolling);
 </template>
 
 <style scoped>
-.service-container {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  width: 100%;
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
+.service-container { display: flex; flex-direction: column; }
+.service-main { flex: 1; min-height: 0; overflow: auto; padding-bottom: 20px; }
+.service-heading { margin-block: 23px 16px; }
+.service-grid { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(275px, 1fr); gap: 13px; min-height: 430px; height: calc(100dvh - 208px); }
+.left-section { display: grid; grid-template-columns: minmax(145px, .67fr) minmax(0, 1fr); gap: 12px; min-height: 0; }
+.conversation-list, .chat-area, .customer-info-area, .registration-management-area { min-width: 0; min-height: 0; border: 1px solid var(--cc-border); border-radius: 12px; background: var(--cc-surface); overflow: auto; }
+.conversation-list, .chat-area { display: flex; flex-direction: column; }
+.list-title, .chat-header { min-height: 48px; display: flex; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--cc-border); font-size: 14px; }
+.chat-header { justify-content: space-between; gap: 6px; }
+.customer-name { font-weight: 700; }
+.chat-wrapper { flex: 1; min-height: 0; }
+.chat-wrapper :deep(.chat-box) { border: 0; border-radius: 0; }
+.no-chat { display: grid; flex: 1; place-items: center; padding: 12px; font-size: 13px; color: var(--cc-muted); }
+.right-section { display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 12px; min-width: 0; min-height: 0; }
+.customer-info-area, .registration-management-area { padding: 12px; }
+.section-title { margin-bottom: 9px; font-size: 14px; }
+.empty-info { color: var(--cc-muted); font-size: 13px; }
+.customer-registrations { height: calc(100% - 28px); }
+.no-registrations { display: none; }
+.dialog-footer { display: flex; justify-content: flex-end; gap: 8px; }
+@media (max-width: 920px) {
+  .service-grid { height: auto; grid-template-columns: 1fr; }
+  .left-section { height: 450px; }
+  .right-section { grid-template-rows: auto minmax(180px, 1fr); }
+  .registration-management-area { min-height: 260px; }
 }
-
-.main-content {
-  flex: 1;
-  display: flex;
-  background: var(--cc-paper);
-  width: 100%;
-  box-sizing: border-box;
-  overflow: hidden;
-  height: calc(100% - var(--cc-header-h, 60px));
-}
-
-.left-section {
-  width: 60%;
-  height: 100%;
-  display: flex;
-  border-right: 1px solid var(--cc-border);
-}
-
-.conversation-list {
-  width: 280px;
-  height: 100%;
-  background: var(--cc-surface);
-  border-right: 1px solid var(--cc-border);
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
-
-.list-title {
-  padding: 1rem 1.125rem;
-  margin: 0;
-  font-size: 0.95rem;
-  font-weight: 600;
-  font-family: var(--sa-font-heading);
-  border-bottom: 1px solid var(--cc-border);
-  background: var(--cc-paper);
-  color: var(--cc-ink);
-}
-
-.chat-header {
-  height: 56px;
-  padding: 0 1.25rem;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  background: var(--cc-surface);
-  border-bottom: 1px solid var(--cc-border);
-}
-
-.customer-name {
-  font-weight: 600;
-  font-size: 1rem;
-  color: var(--cc-ink);
-  font-family: var(--sa-font-heading);
-}
-
-.chat-area {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  overflow: hidden;
-}
-
-.close-chat-btn {
-  opacity: 0.8;
-  transition: opacity 0.3s;
-}
-
-.close-chat-btn:hover {
-  opacity: 1;
-}
-
-.chat-wrapper {
-  flex: 1;
-  overflow: hidden;
-  height: calc(100% - 60px);
-}
-
-.no-chat {
-  flex: 1;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  background: transparent;
-  height: 100%;
-}
-
-/* 右侧区域样式 */
-.right-section {
-  width: 40%;
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-}
-
-.customer-info-area {
-  flex: 1;
-  padding: 1.25rem;
-  background-color: var(--cc-surface);
-  border-bottom: 1px solid var(--cc-border);
-  overflow: auto;
-}
-
-.registration-management-area {
-  flex: 1;
-  padding: 20px;
-  background-color: white;
-  overflow: auto;
-}
-
-.section-title {
-  margin-top: 0;
-  margin-bottom: 20px;
-  font-size: 1.05rem;
-  font-weight: 600;
-  font-family: var(--sa-font-heading, 'Poppins', sans-serif);
-  color: var(--sa-text, #0f172a);
-}
-
-.empty-info {
-  height: 100%;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  padding: 20px 0;
-}
-
-.customer-details {
-  margin-bottom: 20px;
-}
-
-.customer-registrations {
-  height: calc(100% - 40px);
-  display: flex;
-  flex-direction: column;
-}
-
-.dialog-footer {
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
+@media (max-width: 540px) {
+  .left-section { height: auto; grid-template-columns: 1fr; grid-template-rows: minmax(98px, auto) 365px; }
+  .conversation-list { max-height: 180px; }
 }
 </style>

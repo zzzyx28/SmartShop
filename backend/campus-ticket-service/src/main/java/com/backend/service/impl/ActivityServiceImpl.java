@@ -1,10 +1,13 @@
 package com.backend.service.impl;
 
+import com.backend.contract.ActivityHistoryPage;
+import com.backend.contract.ActivityPhase;
 import com.backend.dao.mapper.ActivityMapper;
 import com.backend.dao.mapper.TicketTierMapper;
 import com.backend.entity.Activity;
 import com.backend.entity.TicketTier;
 import com.backend.service.ActivityService;
+import com.backend.service.TicketWriteLocks;
 import com.backend.service.WaitlistService;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
@@ -14,6 +17,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -25,12 +29,16 @@ import java.util.UUID;
 
 @Service
 public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> implements ActivityService {
+    private static final int HISTORY_PAGE_SIZE = 10;
 
     @Autowired
     private TicketTierMapper ticketTierMapper;
 
     @Autowired
     private WaitlistService waitlist;
+
+    @Autowired
+    private TicketWriteLocks locks;
 
     @Autowired
     private JdbcTemplate jdbc;
@@ -92,7 +100,7 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
     @Override
     @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public boolean updateWithTiers(Activity activity) {
-        waitlist.lockActivity(activity.getId());
+        locks.lockActivityForUpdate(activity.getId());
         Activity existing = getById(activity.getId());
         if (existing == null) {
             throw new IllegalStateException("活动不存在");
@@ -120,6 +128,12 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
 
         prepareActivityAndTiers(activity, tierList, false);
         validateTierList(tierList);
+        Set<Long> existingIds = new HashSet<>(existingTiers.stream().map(TicketTier::getId).toList());
+        for (TicketTier tier : tierList) {
+            if (tier.getId() != null && !existingIds.contains(tier.getId())) {
+                throw new IllegalArgumentException("票档不属于该活动");
+            }
+        }
 
         boolean ok = updateById(activity);
         if (!ok) {
@@ -199,7 +213,7 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
     @Override
     @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public boolean deleteActivity(Long id) {
-        waitlist.lockActivity(id);
+        locks.lockActivityForUpdate(id);
         int refs = jdbc.queryForObject(
                 "SELECT (SELECT COUNT(*) FROM registration WHERE activity_id=?)"
                         + " + (SELECT COUNT(*) FROM waitlist WHERE activity_id=?)",
@@ -261,14 +275,43 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
     @Override
     public List<Activity> searchActivities(String activityType, String venue,
             LocalDateTime startTime, LocalDateTime endTime) {
+        return list(activityFilters(activityType, venue, startTime, endTime)
+                .eq(Activity::getStatus, 1).orderByAsc(Activity::getEventStart));
+    }
+
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public ActivityHistoryPage searchActivityHistory(LocalDate startDate, LocalDate endDate, int page,
+            String activityType, String venue) {
+        if (startDate.isAfter(endDate) || page < 1) {
+            throw new IllegalArgumentException("开始日期不能晚于结束日期，页码从 1 开始");
+        }
+        var query = activityFilters(activityType, venue, startDate.atStartOfDay(), null)
+                .lt(Activity::getEventStart, endDate.plusDays(1).atStartOfDay());
+        long total = count(query);
+        long offset = (page - 1L) * HISTORY_PAGE_SIZE;
+        List<ActivityHistoryPage.Item> items = List.of();
+        if (offset < total) {
+            items = list(query.select(Activity::getId, Activity::getActivityCode, Activity::getTitle,
+                            Activity::getActivityType, Activity::getClubName, Activity::getVenue,
+                            Activity::getEventStart)
+                    .orderByDesc(Activity::getEventStart, Activity::getId)
+                    .last("LIMIT " + HISTORY_PAGE_SIZE + " OFFSET " + offset)).stream()
+                    .map(a -> new ActivityHistoryPage.Item(a.getId(), a.getActivityCode(), a.getTitle(),
+                            a.getActivityType(), a.getClubName(), a.getVenue(), a.getEventStart()))
+                    .toList();
+        }
+        return new ActivityHistoryPage(startDate, endDate, page, HISTORY_PAGE_SIZE, total,
+                offset + HISTORY_PAGE_SIZE < total, items);
+    }
+
+    private LambdaQueryWrapper<Activity> activityFilters(String activityType, String venue,
+            LocalDateTime startTime, LocalDateTime endTime) {
         LambdaQueryWrapper<Activity> q = new LambdaQueryWrapper<>();
-        q.eq(activityType != null && !activityType.isBlank(), Activity::getActivityType, activityType)
+        return q.eq(activityType != null && !activityType.isBlank(), Activity::getActivityType, activityType)
                 .like(venue != null && !venue.isBlank(), Activity::getVenue, venue)
                 .ge(startTime != null, Activity::getEventStart, startTime)
-                .le(endTime != null, Activity::getEventStart, endTime)
-                .eq(Activity::getStatus, 1)
-                .orderByAsc(Activity::getEventStart);
-        return list(q);
+                .le(endTime != null, Activity::getEventStart, endTime);
     }
 
     @Override
@@ -285,17 +328,8 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
         int n = Math.min(Math.max(limit, 1), 30);
         LambdaQueryWrapper<Activity> q = new LambdaQueryWrapper<>();
         q.eq(Activity::getStatus, 1)
-                .ge(Activity::getRegistrationStart, LocalDateTime.now())
-                .orderByAsc(Activity::getRegistrationStart)
-                .last("LIMIT " + n);
-        List<Activity> upcoming = list(q);
-        if (!upcoming.isEmpty()) {
-            return upcoming;
-        }
-        q = new LambdaQueryWrapper<>();
-        q.eq(Activity::getStatus, 1)
-                .ge(Activity::getEventStart, LocalDateTime.now())
-                .orderByAsc(Activity::getEventStart)
+                .gt(Activity::getEventStart, ActivityPhase.campusNow())
+                .orderByAsc(Activity::getEventStart, Activity::getId)
                 .last("LIMIT " + n);
         return list(q);
     }

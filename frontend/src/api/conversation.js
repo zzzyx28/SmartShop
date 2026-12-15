@@ -28,6 +28,10 @@ export function listConversationsByUserId(userId) {
   return get(`${API_PREFIX}/conversation/user/${userId}`);
 }
 
+export function listConversationContents(userId) {
+  return get(`${API_PREFIX}/conversation/user/${userId}/contents`);
+}
+
 /**
  * 获取客服会话列表（仅已转人工的会话）
  * @param {number} serviceUserId - 客服用户ID

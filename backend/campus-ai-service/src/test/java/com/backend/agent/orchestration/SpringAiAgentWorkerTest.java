@@ -119,6 +119,43 @@ class SpringAiAgentWorkerTest {
             assertEquals("2026-11-07T14:00:00", result.path("data").get(0).path("eventStart").asText());
         }
     }
+
+    @Test void emptyHistoryIsCitableEvidenceAndStudentCannotChooseStaffStatistics() throws Exception {
+        try (var application = new org.springframework.context.annotation.AnnotationConfigApplicationContext()) {
+            var ai = mock(com.backend.service.AiService.class);
+            var start = java.time.LocalDate.of(2025, 12, 14);
+            var end = java.time.LocalDate.of(2026, 12, 14);
+            when(ai.searchActivityHistory(com.backend.service.AiService.ActivityPeriod.PAST_YEAR,
+                    null, null, null, null, null)).thenReturn(
+                    new com.backend.contract.ActivityHistoryPage(start, end, 1, 10, 0, false, List.of()));
+            application.registerBean(com.backend.service.AiService.class, () -> ai);
+            application.register(AiToolsConfig.class);
+            application.refresh();
+            var registry = new FunctionCallbackContext();
+            registry.setApplicationContext(application);
+            var callback = registry.getFunctionCallback("searchActivityHistory", null);
+            when(callbacks.getFunctionCallback(eq("searchActivityHistory"), isNull())).thenReturn(callback);
+            var count = new AtomicInteger();
+            when(model.complete(anyList(), anyList(), any())).thenAnswer(inv -> {
+                List<org.springframework.ai.openai.api.OpenAiApi.FunctionTool> tools = inv.getArgument(1);
+                assertTrue(tools.stream().noneMatch(tool -> tool.function().name().equals("getActivityStats")));
+                if (count.getAndIncrement() == 0) return reply("searchActivityHistory", "{\"period\":\"PAST_YEAR\"}");
+                List<org.springframework.ai.openai.api.OpenAiApi.ChatCompletionMessage> messages = inv.getArgument(0);
+                var observation = mapper.readTree(messages.getLast().content());
+                assertTrue(observation.path("success").asBoolean());
+                assertEquals(0, observation.path("data").path("total").asInt(-1));
+                return reply("submitEvidence", AgentProtocol.json(mapper, new ExpertResult.Submission(
+                        ExpertResult.Status.SUCCESS, "近一年没有活动",
+                        List.of(new ExpertResult.Fact("查询返回零条记录", List.of(observation.path("sourceRef").asText()))),
+                        List.of(), null)));
+            });
+
+            var result = worker.execute(AgentRole.ACTIVITY_RESEARCHER, "查询近一年的活动", List.of(), context());
+            assertEquals("searchActivityHistory", result.observations().getFirst().tool());
+            assertEquals(2, count.get());
+        }
+    }
+
     private AgentExecutionContext context() { return new AgentExecutionContext("run", "conv", 7L, "alice", 1, new RunBudget(64000, 0)); }
     private AgentModel.Reply reply(String tool, String args) { return new AgentModel.Reply(null, List.of(new AgentModel.Call("call-" + UUID.randomUUID(), tool, args))); }
     private AgentModel.Reply submission(String ref) {

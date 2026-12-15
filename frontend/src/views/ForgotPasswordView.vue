@@ -1,4 +1,5 @@
 <script setup>
+import BrandMark from '@/components/common/BrandMark.vue';
 import { ref, reactive } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
@@ -139,6 +140,7 @@ const goToLogin = () => {
   <div class="forgot-container cc-page-bg">
     <div class="forgot-box">
       <div class="forgot-header">
+        <RouterLink class="auth-brand" to="/login" aria-label="返回登录"><BrandMark /></RouterLink>
         <h2>找回密码</h2>
         <p>重置您的账号密码</p>
       </div>
@@ -239,13 +241,11 @@ const goToLogin = () => {
 <style scoped>
 .forgot-container {
   width: 100%;
-  height: 100%;
+  min-height: 100%;
   display: flex;
   justify-content: center;
   align-items: center;
   box-sizing: border-box;
-  position: absolute;
-  inset: 0;
   padding: 1.25rem;
 }
 
@@ -254,7 +254,7 @@ const goToLogin = () => {
   max-width: 520px;
   background: var(--cc-surface);
   border-radius: var(--sa-radius-lg);
-  padding: 2.5rem;
+  padding: clamp(18px, 5vw, 36px);
   box-shadow: var(--sa-shadow-md);
   border: 1px solid var(--cc-border);
 }
@@ -314,4 +314,5 @@ const goToLogin = () => {
   justify-content: center;
   align-items: center;
 }
+.auth-brand { display: inline-flex; margin-bottom: 17px; }
 </style>

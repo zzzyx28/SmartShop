@@ -2,6 +2,7 @@
 import { ref, reactive, onMounted } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { activityApi } from '@/api';
+import { getActivityState } from '@/utils/activity-state';
 
 const activities = ref([]);
 const loading = ref(true);
@@ -52,6 +53,7 @@ const fetchActivities = async () => {
         eventEnd: a.eventEnd,
         posterUrl: a.posterUrl,
         status: a.status,
+        phase: a.phase,
         tierList: a.tierList || [],
         createdAt: a.createdAt,
         updatedAt: a.updatedAt
@@ -316,10 +318,10 @@ onMounted(fetchActivities);
       <el-table-column prop="activityType" label="类型" min-width="90" />
       <el-table-column prop="venue" label="地点" min-width="140" />
       <el-table-column prop="eventStart" label="活动开始" min-width="170" />
-      <el-table-column prop="status" label="状态" min-width="90">
+    <el-table-column prop="phase" label="状态" min-width="120">
         <template #default="scope">
-          <el-tag :type="scope.row.status === 1 ? 'success' : 'info'">
-            {{ scope.row.status === 1 ? '开放报名' : '已关闭' }}
+        <el-tag :type="getActivityState(scope.row).tone">
+            {{ getActivityState(scope.row).label }}
           </el-tag>
         </template>
       </el-table-column>
@@ -388,12 +390,12 @@ onMounted(fetchActivities);
             </el-form-item>
           </el-col>
           <el-col :xs="24" :sm="12">
-            <el-form-item label="状态">
+            <el-form-item label="报名设置">
               <el-segmented
                 v-model="activityForm.status"
                 :options="[
-                  { label: '开放报名', value: 1 },
-                  { label: '已关闭', value: 0 }
+                  { label: '按时间开放', value: 1 },
+                  { label: '手动关闭报名', value: 0 }
                 ]"
                 block
               />

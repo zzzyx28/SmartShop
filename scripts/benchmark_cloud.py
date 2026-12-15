@@ -15,7 +15,7 @@ def sql(db,query):
  return subprocess.run(['docker','compose','exec','-T','mysql','bash','-c','MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot --batch --skip-column-names "$1"','_',db],cwd=ROOT,input=query,text=True,capture_output=True,check=True).stdout.strip()
 def main():
  subprocess.run([ROOT/'scripts/prepare_load_demo.sh'],cwd=ROOT,check=True,stdout=subprocess.DEVNULL)
- status,_,login=call('/auth/login','POST',{'username':'admin','password':'admin123','role':'admin'});assert status==200;token=login['data']
+ status,_,login=call('/auth/login','POST',{'username':'demo_admin','password':'Campus123','role':'admin'});assert status==200;token=login['data']
  import base64
  actor=json.loads(base64.urlsafe_b64decode(token.split('.')[1]+'=='))['userId']
  subprocess.run(['docker','compose','exec','-T','redis','redis-cli','DEL',f'campus:gateway:http:user:{actor}'],cwd=ROOT,check=True,stdout=subprocess.DEVNULL)

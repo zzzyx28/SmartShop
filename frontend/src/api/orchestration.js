@@ -25,3 +25,7 @@ export function decideApproval(runId, approved) {
 export function cancelRun(runId) {
   return service({ url: `${API_PREFIX}/agent-runs/${runId}/cancel`, method: 'post' });
 }
+
+export function listRuns() {
+  return service({ url: `${API_PREFIX}/agent-runs`, method: 'get' });
+}

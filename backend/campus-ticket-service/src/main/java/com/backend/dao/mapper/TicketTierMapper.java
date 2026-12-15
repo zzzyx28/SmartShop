@@ -25,6 +25,15 @@ public interface TicketTierMapper extends BaseMapper<TicketTier> {
     @Select("SELECT * FROM ticket_tier WHERE activity_id = #{activityId} ORDER BY is_default DESC, id ASC")
     List<TicketTier> listByActivityId(@Param("activityId") Long activityId);
 
+    @Select("SELECT * FROM ticket_tier WHERE id = #{id} AND activity_id = #{activityId} FOR UPDATE")
+    TicketTier lockById(@Param("activityId") Long activityId, @Param("id") Long id);
+
+    @Select("""
+            SELECT * FROM ticket_tier WHERE id = #{id} AND activity_id = #{activityId} AND capacity > 0
+            FOR UPDATE SKIP LOCKED
+            """)
+    TicketTier tryLockAvailable(@Param("activityId") Long activityId, @Param("id") Long id);
+
     @Delete("DELETE FROM ticket_tier WHERE activity_id = #{activityId}")
     int deleteByActivityId(@Param("activityId") Long activityId);
 
